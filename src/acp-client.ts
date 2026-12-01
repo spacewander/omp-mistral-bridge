@@ -248,8 +248,44 @@ function zeroCost(): Usage['cost'] {
   return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
 }
 
-function toUsage(input: number, output: number, cacheRead: number, totalTokens: number): Usage {
-  return { input, output, cacheRead, cacheWrite: 0, totalTokens, cost: zeroCost() };
+/**
+ * Vibe's `_meta.promptTokens` / `completionTokens` / `cachedTokens` /
+ * `totalTokens` and the `session/prompt` response usage are SESSION CUMULATIVE:
+ * they count every model call since the session started and climb past the
+ * context window on their own (the runtime comment on `_context_tokens` says
+ * exactly that). A Usage for one turn is the delta from the prompt baseline.
+ */
+interface CumulativeUsage {
+  input: number;
+  output: number;
+  cacheRead: number;
+  totalTokens: number;
+}
+
+function zeroCumulative(): CumulativeUsage {
+  return { input: 0, output: 0, cacheRead: 0, totalTokens: 0 };
+}
+
+/** omp's `Usage.contextTokens`: the live context of the newest model call. Pi ignores it. */
+interface TurnUsage extends Usage {
+  contextTokens?: number;
+}
+
+function toUsage(
+  cumulative: CumulativeUsage,
+  baseline: CumulativeUsage,
+  contextTokens: number | undefined
+): TurnUsage {
+  const delta = (now: number, before: number): number => Math.max(0, now - before);
+  return {
+    input: delta(cumulative.input, baseline.input),
+    output: delta(cumulative.output, baseline.output),
+    cacheRead: delta(cumulative.cacheRead, baseline.cacheRead),
+    cacheWrite: 0,
+    totalTokens: delta(cumulative.totalTokens, baseline.totalTokens),
+    cost: zeroCost(),
+    ...(contextTokens !== undefined ? { contextTokens } : {}),
+  };
 }
 
 /** Wire shape of the unstable `session/prompt` response `usage` field. */
@@ -268,30 +304,30 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function mapWireUsage(raw: unknown, fallback: Usage | null): Usage {
-  if (!isPlainObject(raw)) return fallback ?? toUsage(0, 0, 0, 0);
+function mapWireUsage(raw: unknown, fallback: CumulativeUsage): CumulativeUsage {
+  if (!isPlainObject(raw)) return fallback;
   const wire = raw as WirePromptUsage;
-  return toUsage(
-    num(wire.inputTokens),
-    num(wire.outputTokens),
-    num(wire.cachedReadTokens),
-    num(wire.totalTokens)
-  );
+  return {
+    input: num(wire.inputTokens),
+    output: num(wire.outputTokens),
+    cacheRead: num(wire.cachedReadTokens),
+    totalTokens: num(wire.totalTokens),
+  };
 }
 
 function mapUsageUpdate(update: acp.UsageUpdate): {
-  usage: Usage;
+  cumulative: CumulativeUsage;
   contextSize: number;
   contextUsed: number;
 } {
   const meta = isPlainObject(update._meta) ? update._meta : {};
   return {
-    usage: toUsage(
-      num(meta[USAGE_UPDATE_META.promptTokens]),
-      num(meta[USAGE_UPDATE_META.completionTokens]),
-      num(meta[USAGE_UPDATE_META.cachedTokens]),
-      num(meta[USAGE_UPDATE_META.totalTokens])
-    ),
+    cumulative: {
+      input: num(meta[USAGE_UPDATE_META.promptTokens]),
+      output: num(meta[USAGE_UPDATE_META.completionTokens]),
+      cacheRead: num(meta[USAGE_UPDATE_META.cachedTokens]),
+      totalTokens: num(meta[USAGE_UPDATE_META.totalTokens]),
+    },
     contextSize: update.size,
     contextUsed: update.used,
   };
@@ -482,7 +518,12 @@ export class AcpSession {
   private readonly toolCalls = new Map<string, ToolCallInfo>();
   private activePrompt: AcpPrompt | null = null;
   private dirtyFlag = false;
-  private lastUsage: Usage | null = null;
+  /** Cumulative counters at the current prompt's start; a turn's Usage is the delta from it. */
+  private usageBaseline: CumulativeUsage = zeroCumulative();
+  /** Latest cumulative counters Vibe reported for this session. */
+  private cumulativeUsage: CumulativeUsage = zeroCumulative();
+  /** `usage_update.used` of the newest model call: the live context. */
+  private contextUsed: number | undefined;
   private closed = false;
 
   constructor(process: VibeAcpProcess, response: acp.NewSessionResponse, params: NewSessionParams) {
@@ -554,6 +595,7 @@ export class AcpSession {
     }
     const blocks: acp.ContentBlock[] =
       typeof input === 'string' ? [{ type: 'text', text: input }] : input;
+    this.usageBaseline = this.cumulativeUsage;
     const prompt = new AcpPrompt();
     this.activePrompt = prompt;
     void this.runPrompt(prompt, blocks);
@@ -567,9 +609,10 @@ export class AcpSession {
         prompt: blocks,
       });
       const rawUsage = (response as unknown as Record<string, unknown>)[PROMPT_RESPONSE_USAGE];
+      this.cumulativeUsage = mapWireUsage(rawUsage, this.cumulativeUsage);
       prompt.finish({
         stopReason: response.stopReason,
-        usage: mapWireUsage(rawUsage, this.lastUsage),
+        usage: toUsage(this.cumulativeUsage, this.usageBaseline, this.contextUsed),
       });
     } catch (error) {
       prompt.fail(this.process.classifyError(error));
@@ -651,7 +694,6 @@ export class AcpSession {
     }
     const event = this.mapUpdate(update);
     if (!event) return;
-    if (event.type === 'usage') this.lastUsage = event.usage;
     if (event.type === 'tool_call') this.onParkedToolCall?.(event.toolCall);
     this.activePrompt?.push(event);
   }
@@ -725,9 +767,11 @@ export class AcpSession {
       }
       case 'usage_update': {
         const mapped = mapUsageUpdate(update);
+        this.cumulativeUsage = mapped.cumulative;
+        this.contextUsed = mapped.contextUsed;
         return {
           type: 'usage',
-          usage: mapped.usage,
+          usage: toUsage(mapped.cumulative, this.usageBaseline, mapped.contextUsed),
           contextSize: mapped.contextSize,
           contextUsed: mapped.contextUsed,
         };

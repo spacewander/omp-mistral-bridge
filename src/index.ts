@@ -43,12 +43,12 @@
  * stores a key, AGENTS.md §14).
  */
 import type { ExtensionAPI, ProviderConfig } from '@earendil-works/pi-coding-agent';
-import { getBuiltinProviders } from '@earendil-works/pi-ai/providers/all';
+import { reservedProviderNames as hostReservedProviderNames } from './host-catalog.ts';
 import { DEFAULT_PROVIDER_NAME, loadConfig, type BridgeConfig } from './config.ts';
 import type { SpawnChildFn } from './acp-client.ts';
 import { MistralProvider } from './provider.ts';
 import { registerAskVibeTool, type AskVibeManager, type RegisterAskVibeDeps } from './ask-vibe.ts';
-import { ModelCatalog, PI_BUILTIN_MISTRAL_PROVIDER } from './models.ts';
+import { ModelCatalog } from './models.ts';
 // The capability fallbacks and the reserved builtin provider name live in
 // src/models.ts (T7) next to the catalog that uses them; re-exported here so
 // the entry-point module keeps its stable public surface.
@@ -88,12 +88,12 @@ export const BRIDGE_API_KEY = 'not-used';
  * `pi.registerProvider` REPLACES the named provider's model list, so
  * registering an already-registered name would shadow it. The ExtensionAPI
  * has no provider-listing method, so the reserved set is resolved at RUNTIME
- * from pi-ai's public builtin catalog (`@earendil-works/pi-ai/providers/all`,
- * a documented package subpath — no private reach-through), plus `mistral`
- * explicitly in case the catalog ever changes.
+ * from the host's own builtin catalog (Pi's `providers/all` or omp's
+ * `pi-catalog/models`), plus a static list of the providers common to both
+ * hosts in case no catalog resolves.
  */
 export function reservedProviderNames(): ReadonlySet<string> {
-  return new Set<string>([...getBuiltinProviders(), PI_BUILTIN_MISTRAL_PROVIDER]);
+  return hostReservedProviderNames();
 }
 
 /** Test/deps injection for {@link registerMistralProvider}. */

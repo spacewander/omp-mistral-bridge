@@ -483,6 +483,7 @@ describe('prompt: streaming, event mapping, result', () => {
         cacheRead: 5,
         cacheWrite: 0,
         totalTokens: 105,
+        contextTokens: 100,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
       });
       expect(usage.contextSize).toBe(200_000);
@@ -494,12 +495,66 @@ describe('prompt: streaming, event mapping, result', () => {
       expect(result.usage.output).toBe(20);
       expect(result.usage.cacheRead).toBe(5);
       expect(result.usage.totalTokens).toBe(105);
+      expect(result.usage).toMatchObject({ contextTokens: 100 });
       expect(result.usage.cost).toEqual({
         input: 0,
         output: 0,
         cacheRead: 0,
         cacheWrite: 0,
         total: 0,
+      });
+    } finally {
+      await h.pool.dispose();
+    }
+  });
+
+  it('reports per-turn usage as the delta from the session baseline (Vibe stats are cumulative)', async () => {
+    const h = makePool({
+      promptScript: async (params, agent, fake) => {
+        const first = fake.promptCount === 1;
+        await sendUpdate(agent, params.sessionId, {
+          sessionUpdate: 'usage_update',
+          used: first ? 100 : 150,
+          size: 200_000,
+          _meta: {
+            promptTokens: first ? 80 : 180,
+            completionTokens: first ? 20 : 40,
+            cachedTokens: first ? 5 : 10,
+            totalTokens: first ? 105 : 225,
+          },
+        });
+        return {
+          stopReason: 'end_turn',
+          [PROMPT_RESPONSE_USAGE]: {
+            totalTokens: first ? 105 : 225,
+            inputTokens: first ? 80 : 180,
+            outputTokens: first ? 20 : 40,
+            cachedReadTokens: first ? 5 : 10,
+          },
+        };
+      },
+    });
+    try {
+      const proc = await h.pool.get('devstral-small');
+      const session = await proc.newSession({ cwd: CWD, mcpServer: MCP_SERVER });
+
+      const first = await collect(session.prompt('first'));
+      expect(first.result.usage).toMatchObject({
+        input: 80,
+        output: 20,
+        cacheRead: 5,
+        totalTokens: 105,
+        contextTokens: 100,
+      });
+
+      const second = await collect(session.prompt('second'));
+      // Vibe reports 180/40/10/225 cumulatively; this turn spent the delta.
+      expect(second.result.usage).toMatchObject({
+        input: 100,
+        output: 20,
+        cacheRead: 5,
+        totalTokens: 120,
+        contextTokens: 150,
       });
     } finally {
       await h.pool.dispose();

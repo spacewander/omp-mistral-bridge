@@ -40,6 +40,24 @@ import type {
 } from '@earendil-works/pi-ai';
 import { PI_TOOL_PREFIX } from './vibe-protocol.ts';
 
+/**
+ * omp adds a `developer` role to the Pi message union (reminders and notices
+ * the host injects). Its payload matches a user message, so the transcript
+ * renders and digests it as user content.
+ */
+interface DeveloperMessage {
+  readonly role: 'developer';
+  readonly content: string | (TextContent | ImageContent)[];
+}
+
+/** A Pi message as either host supplies it; omp adds the `developer` role. */
+type HostMessage = Message | DeveloperMessage;
+
+function isDeveloper(message: HostMessage): message is DeveloperMessage {
+  const role: string = message.role;
+  return role === 'developer';
+}
+
 /** Default cap on the kept transcript text for one rebuild prompt. */
 export const DEFAULT_MAX_TRANSCRIPT_CHARS = 200_000;
 /** Default per-tool-result cap inside a transcript. */
@@ -188,7 +206,7 @@ function renderToolResult(message: ToolResultMessage, maxToolResultChars: number
  * prompt separately. Deterministic: identical input renders identically.
  */
 export function renderTranscript(
-  messages: readonly Message[],
+  messages: readonly HostMessage[],
   options: RenderTranscriptOptions = {}
 ): string {
   // NaN would make every length comparison false (and the tail-cut loop
@@ -201,9 +219,13 @@ export function renderTranscript(
   const parts: string[] = [];
   for (const message of messages) {
     if (message.role === 'system') continue;
-    if (message.role === 'user') parts.push(`[user]\n${renderContent(message.content)}`);
-    else if (message.role === 'assistant') parts.push(`[assistant]\n${renderAssistant(message)}`);
-    else parts.push(renderToolResult(message, maxToolResultChars));
+    if (message.role === 'user' || isDeveloper(message)) {
+      parts.push(`[user]\n${renderContent(message.content)}`);
+    } else if (message.role === 'assistant') {
+      parts.push(`[assistant]\n${renderAssistant(message)}`);
+    } else {
+      parts.push(renderToolResult(message, maxToolResultChars));
+    }
   }
   const text = parts.join('\n\n');
   if (text.length <= maxChars) return text;
@@ -240,20 +262,21 @@ export function renderTranscript(
  * src/session-map.ts) fall back to their transcript rendering as one text
  * block.
  */
-export function renderDelta(newMessages: readonly Message[]): string | acp.ContentBlock[] {
+export function renderDelta(newMessages: readonly HostMessage[]): string | acp.ContentBlock[] {
   if (newMessages.length === 0) return '';
   const blocks: acp.ContentBlock[] = [];
   const texts: string[] = [];
   let allPlainUserText = true;
   for (const message of newMessages) {
-    if (message.role === 'user') {
-      if (typeof message.content === 'string') {
-        texts.push(message.content);
-        blocks.push({ type: 'text', text: message.content });
+    if (message.role === 'user' || isDeveloper(message)) {
+      const content = message.content;
+      if (typeof content === 'string') {
+        texts.push(content);
+        blocks.push({ type: 'text', text: content });
         continue;
       }
       allPlainUserText = false;
-      for (const block of message.content) {
+      for (const block of content) {
         blocks.push(
           block.type === 'text'
             ? { type: 'text', text: block.text }
@@ -319,7 +342,10 @@ function canonicalUserContent(content: UserContent): unknown {
  * only. Timestamps, usage, ids (toolCall ids, response ids) and every other
  * field Pi may regenerate are dropped.
  */
-function canonicalMessage(message: Message): unknown {
+function canonicalMessage(message: HostMessage): unknown {
+  if (isDeveloper(message)) {
+    return { role: 'developer', content: canonicalUserContent(message.content) };
+  }
   switch (message.role) {
     case 'system':
       return { role: 'system', content: canonicalUserContent(message.content) };
@@ -351,7 +377,7 @@ function canonicalMessage(message: Message): unknown {
  * message (ADR-0003): the same logical history digests identically no matter
  * which ids/timestamps/usage Pi attached, and any content change flips it.
  */
-export function digestMessages(messages: readonly Message[]): string {
+export function digestMessages(messages: readonly HostMessage[]): string {
   return createHash('sha256')
     .update(canonicalJson(messages.map(canonicalMessage)), 'utf8')
     .digest('hex');

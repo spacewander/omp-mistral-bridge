@@ -341,6 +341,7 @@ describe('MistralProvider.streamSimple: text turn + delta reuse (ADR-0003)', () 
         cacheRead: 5,
         cacheWrite: 0,
         totalTokens: 105,
+        contextTokens: 100,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
       });
 
@@ -2710,9 +2711,11 @@ describe('MistralProvider.streamSimple: dead-turn corrective retry (ADR-0010)', 
           stopReason: 'end_turn',
           [PROMPT_RESPONSE_USAGE]: {
             totalTokens: fake.promptCount === 1 ? 105 : 210,
-            inputTokens: 80,
-            outputTokens: 20,
-            cachedReadTokens: 5,
+            // Vibe reports session totals; the second prompt's delta is this
+            // turn's spend (the counters only ever grow).
+            inputTokens: fake.promptCount === 1 ? 80 : 160,
+            outputTokens: fake.promptCount === 1 ? 20 : 40,
+            cachedReadTokens: fake.promptCount === 1 ? 5 : 10,
           },
         };
       },
@@ -2730,7 +2733,7 @@ describe('MistralProvider.streamSimple: dead-turn corrective retry (ADR-0010)', 
         output: 20,
         cacheRead: 5,
         cacheWrite: 0,
-        totalTokens: 210,
+        totalTokens: 105,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
       });
       // exactly one corrective prompt, on the same ACP session

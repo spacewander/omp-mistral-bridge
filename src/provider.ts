@@ -40,8 +40,6 @@ import { join } from 'node:path';
 import * as acp from '@agentclientprotocol/sdk';
 import {
   createAssistantMessageEventStream,
-  getCurrentSystemPrompt,
-  getCurrentTools,
   type Api,
   type AssistantMessage,
   type AssistantMessageEvent,
@@ -57,6 +55,7 @@ import {
   type TranscriptContext,
   type Usage,
 } from '@earendil-works/pi-ai';
+import { currentSystemPrompt, currentTools, type HostContext } from './host-context.ts';
 import {
   AcpClientError,
   classifyAcpError,
@@ -447,8 +446,11 @@ export class MistralProvider {
     options?: SimpleStreamOptions
   ): AssistantMessageEventStream {
     const stream = createAssistantMessageEventStream();
-    const systemPrompt = getCurrentSystemPrompt(context.messages);
-    const tools = getCurrentTools(context.messages);
+    // Pi normalizes the prompt and tools into the transcript; omp passes them
+    // as context fields. HostContext reads both shapes.
+    const hostContext = context as unknown as HostContext;
+    const systemPrompt = currentSystemPrompt(hostContext);
+    const tools = currentTools(hostContext);
     const key = sessionKey(options, context.messages, systemPrompt);
     const modelAlias = this.modelAliasFor(model);
     const state = this.sessions.get(key, modelAlias);

@@ -166,8 +166,25 @@ function computeCallId(turn: number, piToolName: string, args: unknown): string 
   return createHash('sha256').update(payload, 'utf8').digest('hex');
 }
 
+interface SchemaEmitter {
+  toJsonSchema(): unknown;
+}
+
+function hasToJsonSchema(value: unknown): value is SchemaEmitter {
+  if (typeof value !== 'object' || value === null) return false;
+  if (!('toJsonSchema' in value)) return false;
+  return typeof value.toJsonSchema === 'function';
+}
+
 /** The Pi tool's parameters as an MCP `inputSchema` (MCP requires `type: "object"`). */
 function toInputSchema(parameters: unknown): Record<string, unknown> {
+  // Pi tools carry JSON-schema-shaped TypeBox objects. omptype (omp) keeps the
+  // schema in an internal form and exposes it through `toJsonSchema()` instead,
+  // so spreading alone would publish an empty parameter list.
+  if (hasToJsonSchema(parameters)) {
+    const emitted = parameters.toJsonSchema();
+    return isPlainObject(emitted) ? { ...emitted, type: 'object' } : { type: 'object' };
+  }
   const base = isPlainObject(parameters) ? parameters : {};
   return { ...base, type: 'object' };
 }

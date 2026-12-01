@@ -42,7 +42,7 @@
  */
 import type { ProviderModelConfig } from '@earendil-works/pi-coding-agent';
 import type * as acp from '@agentclientprotocol/sdk';
-import { getBuiltinModels } from '@earendil-works/pi-ai/providers/all';
+import { builtinModels } from './host-catalog.ts';
 import {
   AcpClientError,
   defaultDebugLogDir,
@@ -216,9 +216,9 @@ export async function discoverModels(options: DiscoverModelsOptions): Promise<Di
   }
 }
 
-/** Pi's own builtin registry of the `mistral` provider — the §9 enrichment source (read-only generated catalog, no network). */
+/** The host's builtin registry of the `mistral` provider — the §9 enrichment source (read-only generated catalog, no network). */
 function defaultBuiltinModels(): readonly RegistryModel[] {
-  return getBuiltinModels(PI_BUILTIN_MISTRAL_PROVIDER);
+  return builtinModels(PI_BUILTIN_MISTRAL_PROVIDER);
 }
 
 export interface ModelCatalogOptions {
