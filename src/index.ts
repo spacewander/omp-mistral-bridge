@@ -77,6 +77,51 @@ export const BRIDGE_BASE_URL = 'vibe-acp';
 export const BRIDGE_API_KEY = 'not-used';
 
 /**
+ * omp rebinds extension factories into every subagent session. Each rebind
+ * calls `registerProvider`, and the host installs `streamSimple` in a
+ * PROCESS-GLOBAL custom-API registry keyed by {@link BRIDGE_API} (last writer
+ * wins). A subagent registration must therefore not become the request
+ * target: its `session_shutdown` would abort the main session's in-flight
+ * turn, and the registry would keep a disposed provider. The registered
+ * function resolves the provider at request time instead, and only a MAIN
+ * session's `session_start` claims it.
+ */
+let activeMainProvider: MistralProvider | null = null;
+
+/**
+ * Providers of the live MAIN sessions, keyed by the Pi session id that also
+ * arrives in `streamSimple` options. A subagent's model calls carry a session
+ * id that is not a main session; they intentionally fall back to the main
+ * provider so one provider instance serves the whole process.
+ */
+const mainProviders = new Map<string, MistralProvider>();
+
+/** True when the host marks this session as a spawned subagent (omp). */
+function isSubagentSession(ctx: unknown): boolean {
+  const agent = (ctx as { agent?: { kind?: unknown } } | undefined)?.agent;
+  return agent?.kind === 'sub';
+}
+
+/** The Pi session id from an extension event context, when the host exposes one. */
+function sessionIdOf(ctx: unknown): string | undefined {
+  const manager = (ctx as { sessionManager?: { getSessionId?: () => unknown } } | undefined)
+    ?.sessionManager;
+  const id = manager?.getSessionId?.();
+  return typeof id === 'string' && id.length > 0 ? id : undefined;
+}
+
+/** The live provider of `sessionId`, else the newest live main provider. */
+function liveMainProvider(sessionId: string | undefined): MistralProvider | undefined {
+  const bySession = sessionId === undefined ? undefined : mainProviders.get(sessionId);
+  if (bySession && !bySession.isDisposed) return bySession;
+  if (activeMainProvider && !activeMainProvider.isDisposed) return activeMainProvider;
+  for (const provider of mainProviders.values()) {
+    if (!provider.isDisposed) return provider;
+  }
+  return undefined;
+}
+
+/**
  * Conservative capability defaults for a discovered model live in
  * src/models.ts ({@link FALLBACK_CONTEXT_WINDOW} / {@link FALLBACK_MAX_TOKENS},
  * ADR-0005); the catalog enriches them from the option's extra fields,
@@ -248,7 +293,8 @@ function registerProviderWithStartup(
         apiKey: BRIDGE_API_KEY,
         api: BRIDGE_API,
         models: [...models],
-        streamSimple: (model, context, options) => provider.streamSimple(model, context, options),
+        streamSimple: (model, context, options) =>
+          (liveMainProvider(options?.sessionId) ?? provider).streamSimple(model, context, options),
       };
       pi.registerProvider(config.providerName, providerConfig);
     },
@@ -284,10 +330,19 @@ function registerProviderWithStartup(
   })();
   const startupReady = awaitFirstDiscovery(firstDiscovery, config, warn);
 
-  pi.on('session_start', () => {
+  pi.on('session_start', (_event, ctx) => {
+    if (!isSubagentSession(ctx)) {
+      activeMainProvider = provider;
+      const sessionId = sessionIdOf(ctx);
+      if (sessionId) mainProviders.set(sessionId, provider);
+    }
     void provider.openSession();
   });
   pi.on('session_shutdown', () => {
+    if (activeMainProvider === provider) activeMainProvider = null;
+    for (const [sessionId, candidate] of mainProviders) {
+      if (candidate === provider) mainProviders.delete(sessionId);
+    }
     void provider.dispose();
   });
   return { provider, startupReady };

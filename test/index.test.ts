@@ -490,6 +490,62 @@ describe('extension lifecycle wiring (session_start / session_shutdown)', () => 
       await provider.dispose();
     }
   });
+
+  it('a subagent session must not become the process-global custom-API target (omp rebinds factories per subagent)', async () => {
+    const mainFake: FakeSpawnHarness = makeFakeSpawn();
+    const main = makeFakePi();
+    const mainProvider = registerMistralProvider(main.pi, CONFIG, {
+      cwd: CWD,
+      spawnChild: mainFake.spawnChild,
+      logDir: LOG_DIR,
+      onWarn: () => {},
+    });
+    const subFake: FakeSpawnHarness = makeFakeSpawn();
+    const sub = makeFakePi();
+    const subProvider = registerMistralProvider(sub.pi, CONFIG, {
+      cwd: CWD,
+      spawnChild: subFake.spawnChild,
+      logDir: LOG_DIR,
+      onWarn: () => {},
+    });
+    try {
+      await waitFor(() => main.registrations.length === 1, 'main provider registration');
+      await waitFor(() => sub.registrations.length === 1, 'subagent provider registration');
+      await main.handlers.get('session_start')!(
+        { type: 'session_start' },
+        { agent: { kind: 'main' } }
+      );
+      await sub.handlers.get('session_start')!(
+        { type: 'session_start' },
+        { agent: { kind: 'sub' } }
+      );
+
+      // omp's custom-API registry is process-global and keyed by the API id:
+      // the LAST registration wins, so the subagent's config is what a model
+      // request resolves.
+      const sharedStreamSimple = sub.registrations[0].config.streamSimple as (
+        model: Model<Api>,
+        context: TranscriptContext,
+        options?: Partial<SimpleStreamOptions>
+      ) => AssistantMessageEventStream;
+
+      // the subagent ends: only its own provider is disposed
+      await sub.handlers.get('session_shutdown')!({ type: 'session_shutdown' }, {});
+      expect(subProvider.isDisposed).toBe(true);
+      expect(mainProvider.isDisposed).toBe(false);
+
+      // the globally registered (subagent-written) function must still route
+      // to the live MAIN provider, not to the disposed subagent one
+      const result = await collectStream(
+        sharedStreamSimple(MODEL, ctxOf('hi'), { sessionId: 'pi-main' })
+      );
+      expect(result.stopReason).toBe('stop');
+    } finally {
+      await main.handlers.get('session_shutdown')!({ type: 'session_shutdown' }, {});
+      await mainProvider.dispose();
+      await subProvider.dispose();
+    }
+  });
 });
 
 // AGENTS.md §9 (ADR-0005): shipped src/ must not name a concrete Mistral
