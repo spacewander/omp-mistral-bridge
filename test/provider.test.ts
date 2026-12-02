@@ -1020,6 +1020,115 @@ describe('MistralProvider.streamSimple: late MCP call waves while a batch is par
       await h.provider.dispose();
     }
   });
+
+  it('drops a batch while two ACP prompts run concurrently: attribution is ambiguous, neither turn receives a foreign toolCall', async () => {
+    const gateOne = gate();
+    let callTimedOut = false;
+    let promptCount = 0;
+    const h = makeProvider(
+      {
+        promptScript: async (params, agent) => {
+          promptCount += 1;
+          if (promptCount === 1) {
+            await gateOne.opened; // session one: a running prompt, no tool calls
+            return { stopReason: 'end_turn' };
+          }
+          const client = await h.mcpClient();
+          const result = await client.callTool({
+            name: 'pi__echo',
+            arguments: { text: 'from two' },
+          });
+          callTimedOut = result.isError === true;
+          await sendUpdate(agent, params.sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'two done' },
+          });
+          return { stopReason: 'end_turn' };
+        },
+      },
+      { toolPreTimeoutMs: 300 }
+    );
+    try {
+      // two Pi sessions on the same provider (e.g. a main session plus an omp
+      // subagent): both ACP prompts run concurrently when the batch fires
+      const eventsOne: AssistantMessageEvent[] = [];
+      const one = (async () => {
+        const stream = h.provider.streamSimple(MODEL, contextOf([user('one')]), {
+          sessionId: 'pi-1',
+        });
+        for await (const event of stream) eventsOne.push(event);
+        return stream.result();
+      })();
+      await waitFor(() => h.prompts().length === 1, 'prompt one started');
+      const two = collectStream(
+        h.provider.streamSimple(MODEL, contextOf([user('two')]), { sessionId: 'pi-2' })
+      );
+      await waitFor(() => h.batchCount() === 1, 'batch fired');
+      await waitFor(() => h.anomalies.length === 1, 'ambiguity anomaly');
+      expect(h.anomalies[0]).toBe(
+        'MCP batch of 1 call(s) with 2 running ACP prompt(s) — attribution ambiguous, dropped'
+      );
+      const messageTwo = await two;
+      expect(callTimedOut).toBe(true); // the pre-emptive timeout answered the parked call
+      expect(messageTwo.message.stopReason).toBe('stop');
+      expect(messageTwo.message.content).toEqual([{ type: 'text', text: 'two done' }]);
+      gateOne.open();
+      const messageOne = await one;
+      expect(messageOne.stopReason).toBe('stop');
+      expect(messageOne.content).toEqual([]);
+      expect(eventsOne.filter((e) => e.type.startsWith('toolcall'))).toEqual([]);
+    } finally {
+      await h.provider.dispose();
+    }
+  });
+
+  it('attributes a batch to the single running prompt while another prompt is parked on a batch (concurrent session flow)', async () => {
+    let promptCount = 0;
+    const h = makeProvider(
+      {
+        promptScript: async (params, agent) => {
+          promptCount += 1;
+          if (promptCount === 1) {
+            // session one parks on batch A and waits for its results
+            const client = await h.mcpClient();
+            await client.callTool({ name: 'pi__echo', arguments: { text: 'a' } });
+            return { stopReason: 'end_turn' };
+          }
+          // session two runs while one is parked (the omp subagent flow)
+          const client = await h.mcpClient();
+          await client.callTool({ name: 'pi__echo', arguments: { text: 'from two' } });
+          await sendUpdate(agent, params.sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'two done' },
+          });
+          return { stopReason: 'end_turn' };
+        },
+      },
+      { toolPreTimeoutMs: 300 }
+    );
+    try {
+      const one = collectStream(
+        h.provider.streamSimple(MODEL, contextOf([user('one')]), { sessionId: 'pi-1' })
+      );
+      const messageOne = await one;
+      expect(messageOne.message.stopReason).toBe('toolUse'); // parked on batch A
+      const two = collectStream(
+        h.provider.streamSimple(MODEL, contextOf([user('two')]), { sessionId: 'pi-2' })
+      );
+      const messageTwo = await two;
+      // the batch belongs to the one running prompt, not the parked one
+      expect(messageTwo.message.stopReason).toBe('toolUse');
+      const toolCalls = messageTwo.message.content.filter((b) => b.type === 'toolCall');
+      expect(toolCalls).toHaveLength(1);
+      const call = toolCalls[0];
+      if (call.type !== 'toolCall') throw new Error('unreachable');
+      expect(call.name).toBe('echo');
+      expect(call.arguments).toEqual({ text: 'from two' });
+      expect(h.anomalies).toEqual([]);
+    } finally {
+      await h.provider.dispose();
+    }
+  });
 });
 
 describe('MistralProvider.streamSimple: divergence and abort rebuild (ADR-0003)', () => {

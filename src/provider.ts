@@ -844,38 +844,60 @@ export class MistralProvider {
   // ------------------------------------------------------------ batch (park)
 
   /**
-   * A batch of parked MCP calls. A running prompt with an open stream takes
-   * it: Pi toolCall blocks, stream ends with `toolUse`, the ACP prompt stays
-   * parked until the next `streamSimple` delivers the toolResults (ADR-0002).
-   * A later wave of the same model step (it arrived after the batch window,
-   * while the batch is with Pi) is queued on the one parked prompt and
-   * emitted by the continue branch. Otherwise the batch is dropped.
+   * A batch of parked MCP calls. MCP calls carry no ACP session id, so the
+   * origin prompt has to be inferred from the live-turn state:
+   *
+   * - exactly one running prompt with an open stream: the batch becomes that
+   *   turn's Pi toolCall blocks, the stream ends with `toolUse`, the ACP
+   *   prompt stays parked until the next `streamSimple` delivers the
+   *   toolResults (ADR-0002). A prompt parked on a batch is blocked awaiting
+   *   its results and cannot start new calls, so a single running prompt is
+   *   the caller even when parked prompts exist (the omp flow: a subagent
+   *   turn runs while the main session's prompt is parked on the batch that
+   *   spawned it).
+   * - no running prompt and exactly one prompt parked on a batch: a later
+   *   wave of the same model step, queued on that parked prompt and emitted
+   *   by the continue branch.
+   * - anything else (several running prompts — e.g. parallel omp subagents —
+   *   or nothing live): the batch is dropped with an anomaly. The calls stay
+   *   parked and are answered by the pre-emptive tool timeout
+   *   (toolPreTimeoutMs, ADR-0006) — never left hanging, and never emitted
+   *   into a turn that may not be the caller's.
    */
   private onBatch(calls: readonly ParkedCall[]): void {
-    const live = [...this.live.values()].find((l) => !l.prompt.isSettled && !l.current.ended);
-    if (live) {
-      this.emitBatch(live, calls);
+    const running = [...this.live.values()].filter((l) => !l.prompt.isSettled && !l.current.ended);
+    if (running.length === 1) {
+      this.emitBatch(running[0], calls);
       return;
     }
-    // MCP calls carry no ACP session id, so a late wave is attributed only
-    // when exactly one prompt is parked on a batch
-    const parked = [...this.live.values()].filter(
-      (l) =>
-        !l.prompt.isSettled &&
-        l.current.ended &&
-        l.state.pendingToolBatch !== null &&
-        l.state.pendingToolBatch.length > 0
+    if (running.length === 0) {
+      // MCP calls carry no ACP session id, so a late wave is attributed only
+      // when exactly one prompt is parked on a batch
+      const parked = [...this.live.values()].filter(
+        (l) =>
+          !l.prompt.isSettled &&
+          l.current.ended &&
+          l.state.pendingToolBatch !== null &&
+          l.state.pendingToolBatch.length > 0
+      );
+      if (parked.length === 1) {
+        parked[0].lateCalls.push(...calls);
+        return;
+      }
+      // No running prompt to attach the batch to (e.g. a late call after the
+      // prompt settled, after a steering rebuild released the parked calls, or
+      // with several parked prompts). The calls stay parked in the bridge and
+      // are answered by the pre-emptive tool timeout (toolPreTimeoutMs, ~55 s
+      // against Vibe's 60 s per-turn budget, ADR-0006) — never left hanging.
+      this.anomaly(`MCP batch of ${calls.length} call(s) with no running ACP prompt — dropped`);
+      return;
+    }
+    // Several prompts are streaming at once (e.g. parallel omp subagents on
+    // the same provider): the batch can belong to any of them, and emitting
+    // it into a guessed stream would corrupt that turn.
+    this.anomaly(
+      `MCP batch of ${calls.length} call(s) with ${running.length} running ACP prompt(s) — attribution ambiguous, dropped`
     );
-    if (parked.length === 1) {
-      parked[0].lateCalls.push(...calls);
-      return;
-    }
-    // No running prompt to attach the batch to (e.g. a late call after the
-    // prompt settled, after a steering rebuild released the parked calls, or
-    // with several parked prompts). The calls stay parked in the bridge and
-    // are answered by the pre-emptive tool timeout (toolPreTimeoutMs, ~55 s
-    // against Vibe's 60 s per-turn budget, ADR-0006) — never left hanging.
-    this.anomaly(`MCP batch of ${calls.length} call(s) with no running ACP prompt — dropped`);
   }
 
   /**
