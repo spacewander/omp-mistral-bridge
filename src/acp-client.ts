@@ -37,7 +37,6 @@ import {
   PERMISSION_OPTION_ALLOW_ONCE,
   PERMISSION_OPTION_REJECT_ONCE,
   buildBridgeToolMetaPrefix,
-  buildMcpDisplayNamePrefix,
   PROMPT_RESPONSE_USAGE,
   TOOL_CALL_META_TOOL_NAME,
   USAGE_UPDATE_META,
@@ -170,14 +169,17 @@ const BEARER_RE = /Bearer\s+[A-Za-z0-9._~+/=-]+/g;
  */
 export class AcpDebugLog {
   private readonly path: string;
+  private readonly secrets = new Set<string>();
 
-  constructor(
-    dir: string,
-    fileName: string,
-    private readonly secrets: string[]
-  ) {
+  constructor(dir: string, fileName: string, secrets: readonly string[] = []) {
     mkdirSync(dir, { recursive: true });
     this.path = join(dir, fileName);
+    for (const secret of secrets) this.secrets.add(secret);
+  }
+
+  /** Registers a secret discovered after the log opened (a per-session bearer token). */
+  addSecret(secret: string): void {
+    this.secrets.add(secret);
   }
 
   /** Synchronous append: a crash must not lose already-logged lines. */
@@ -359,13 +361,16 @@ function mapUsageUpdate(update: acp.UsageUpdate): {
  */
 export function isBridgeToolName(
   toolName: unknown,
-  mcpServerName: string | undefined
+  bridgeServerName: string | undefined
 ): toolName is string {
-  return (
-    typeof toolName === 'string' &&
-    mcpServerName !== undefined &&
-    toolName.startsWith(buildBridgeToolMetaPrefix(mcpServerName))
-  );
+  if (typeof toolName !== 'string' || bridgeServerName === undefined) return false;
+  const prefix = buildBridgeToolMetaPrefix(bridgeServerName);
+  if (!toolName.startsWith(prefix)) return false;
+  // Per-session servers extend the base (`mcp_<base>_<suffix>.pi__<tool>`);
+  // the unsuffixed `mcp_<base>.pi__<tool>` matches with an empty suffix. A
+  // different server (`mcp_evil.pi__steal`) fails the prefix, a non-`pi__`
+  // tool of a look-alike name fails the tail.
+  return /^[A-Za-z0-9_-]*\.pi__/.test(toolName.slice(prefix.length));
 }
 
 /**
@@ -373,9 +378,12 @@ export function isBridgeToolName(
  * (`mcp_<server>.pi__<tool>` → `pi__<tool>`), i.e. the name the bridge's MCP
  * server published for the tool.
  */
-export function bridgeToolRequestName(toolName: string, mcpServerName: string): string {
-  const displayPrefix = buildMcpDisplayNamePrefix(mcpServerName);
-  return toolName.startsWith(displayPrefix) ? toolName.slice(displayPrefix.length) : toolName;
+export function bridgeToolRequestName(toolName: string, bridgeServerName: string): string {
+  const prefix = buildBridgeToolMetaPrefix(bridgeServerName);
+  if (!toolName.startsWith(prefix)) return toolName;
+  const rest = toolName.slice(prefix.length);
+  const dot = rest.indexOf('.');
+  return dot >= 0 ? rest.slice(dot + 1) : rest;
 }
 
 function readToolName(meta: { [key: string]: unknown } | null | undefined): unknown {
@@ -512,6 +520,8 @@ export class AcpSession {
   readonly sessionId: string;
   readonly modes: acp.SessionModeState | null | undefined;
   readonly configOptions: acp.SessionConfigOption[] | null | undefined;
+  /** MCP server name of this session's bridge endpoint (`<base>_<suffix>`). */
+  readonly bridgeServerName: string | undefined;
   private readonly process: VibeAcpProcess;
   private readonly onParkedToolCall: ((call: ParkedToolCall) => void) | undefined;
   private readonly mapAllToolCalls: boolean;
@@ -531,6 +541,7 @@ export class AcpSession {
     this.sessionId = response.sessionId;
     this.modes = response.modes;
     this.configOptions = response.configOptions;
+    this.bridgeServerName = params.mcpServer?.name;
     this.onParkedToolCall = params.onParkedToolCall;
     this.mapAllToolCalls = params.mapAllToolCalls ?? false;
   }
@@ -730,12 +741,12 @@ export class AcpSession {
         // ignored for Pi mapping. The enabled read_file builtin may execute
         // inside Vibe (ADR-0011), but it stays off the Pi stream: Pi would
         // try to execute an unknown tool (ADR-0002, ADR-0003).
-        if (!isBridgeToolName(toolName, this.process.mcpServerName)) return null;
+        if (!isBridgeToolName(toolName, this.bridgeServerName)) return null;
         return {
           type: 'tool_call',
           toolCall: {
             toolCallId: update.toolCallId,
-            name: bridgeToolRequestName(toolName, this.process.mcpServerName ?? ''),
+            name: bridgeToolRequestName(toolName, this.bridgeServerName ?? ''),
             title: update.title,
             rawInput: update.rawInput,
             rawOutput: update.rawOutput,
@@ -746,13 +757,13 @@ export class AcpSession {
       case 'tool_call_update': {
         const info = this.toolCalls.get(update.toolCallId);
         if (!info) return null;
-        if (!this.mapAllToolCalls && !isBridgeToolName(info.toolName, this.process.mcpServerName))
+        if (!this.mapAllToolCalls && !isBridgeToolName(info.toolName, this.bridgeServerName))
           return null;
         const name = this.mapAllToolCalls
           ? typeof info.toolName === 'string'
             ? info.toolName
             : info.title
-          : bridgeToolRequestName(info.toolName as string, this.process.mcpServerName ?? '');
+          : bridgeToolRequestName(info.toolName as string, this.bridgeServerName ?? '');
         return {
           type: 'tool_call_update',
           toolCall: {
@@ -801,10 +812,13 @@ export interface VibeAcpProcessOptions {
   vibeAcpPath: string;
   cwd?: string | undefined;
   /**
-   * The bridge MCP server of the owning Pi session (env at spawn, ADR-0007).
-   * Omit for a discovery-only process: no Pi tools are served.
+   * Base name of the per-session bridge MCP servers: spawns the child with
+   * `VIBE_ENABLED_TOOLS` for `<base>*_pi__*` (ADR-0007). The per-session
+   * endpoint and token travel in each ACP `session/new`, never in the env
+   * (`VIBE_MCP_SERVERS` would override the same-named ACP entry whole). Omit
+   * for a discovery-only or AskVibe process: no Pi tools are served.
    */
-  mcpServer?: BridgeMcpServer | undefined;
+  bridgeServerName?: string | undefined;
   abortWatchdogMs: number;
   debug: boolean;
   logDir: string;
@@ -855,8 +869,6 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 /** One spawned `vibe-acp` process and its ACP connection. */
 export class VibeAcpProcess {
   readonly modelAlias: string | undefined;
-  /** Name of the bridge MCP server this process was spawned with, if any. */
-  readonly mcpServerName: string | undefined;
   readonly child: VibeChildProcess;
   readonly abortWatchdogMs: number;
   alive = true;
@@ -878,7 +890,6 @@ export class VibeAcpProcess {
     debugLog: AcpDebugLog | null
   ) {
     this.modelAlias = options.modelAlias;
-    this.mcpServerName = options.mcpServer?.name;
     this.child = child;
     this.conn = conn;
     this.ctx = conn.agent;
@@ -898,7 +909,10 @@ export class VibeAcpProcess {
     const env = sanitizeInheritedEnv(process.env);
     Object.assign(
       env,
-      buildProviderProcessEnv({ modelAlias: options.modelAlias, mcpServer: options.mcpServer })
+      buildProviderProcessEnv({
+        modelAlias: options.modelAlias,
+        bridgeServerName: options.bridgeServerName,
+      })
     );
     // Real invariant (AGENTS.md §14): the bridge never SETS a
     // NEVER_SET_ENV_KEY on the child. An inherited `VIBE_HOME` (the user's
@@ -926,8 +940,7 @@ export class VibeAcpProcess {
       const debugLog = options.debug
         ? new AcpDebugLog(
             options.logDir,
-            debugLogFileName(options.logFileBase, process.pid, options.logFileSequence),
-            options.mcpServer ? [options.mcpServer.token] : []
+            debugLogFileName(options.logFileBase, process.pid, options.logFileSequence)
           )
         : null;
       if (!child.stdin || !child.stdout) {
@@ -1013,6 +1026,10 @@ export class VibeAcpProcess {
   }
 
   async newSession(params: NewSessionParams): Promise<AcpSession> {
+    // The ACP `session/new` payload carries this session's bearer token in the
+    // entry headers: register it before the request so the debug log redacts
+    // it (AGENTS.md §15).
+    if (params.mcpServer) this.debugLog?.addSecret(params.mcpServer.token);
     const response = await this.request<acp.NewSessionResponse>('session/new', {
       cwd: params.cwd,
       mcpServers: params.mcpServer ? [buildAcpMcpServerEntry(params.mcpServer)] : [],
@@ -1083,7 +1100,7 @@ export class VibeAcpProcess {
   ): acp.RequestPermissionResponse {
     const session = this.sessions.get(params.sessionId);
     const info = session?.toolCallInfo(params.toolCall.toolCallId);
-    const bridge = info !== undefined && isBridgeToolName(info.toolName, this.mcpServerName);
+    const bridge = info !== undefined && isBridgeToolName(info.toolName, session?.bridgeServerName);
     const wantedId = bridge ? PERMISSION_OPTION_ALLOW_ONCE : PERMISSION_OPTION_REJECT_ONCE;
     const wantedKind: acp.PermissionOptionKind = bridge ? 'allow_once' : 'reject_once';
     const option =
@@ -1168,12 +1185,14 @@ export interface VibeProcessPoolOptions {
   abortWatchdogMs: number;
   debug: boolean;
   /**
-   * The bridge MCP server of the owning Pi session (env at spawn, ADR-0007).
-   * Omit for an AskVibe pool (ADR-0004): the children then serve no Pi tools
-   * (`session/new` gets `mcpServers: []`, no `VIBE_ENABLED_TOOLS` /
-   * `VIBE_MCP_SERVERS`) so Vibe's own builtin tools stay enabled.
+   * Base name of the per-session bridge MCP servers (provider mode): children
+   * spawn with `VIBE_ENABLED_TOOLS` for `<base>*_pi__*` and each ACP
+   * `session/new` carries its own endpoint/token (ADR-0007). Omit for an
+   * AskVibe pool (ADR-0004): the children then serve no Pi tools
+   * (`session/new` gets `mcpServers: []`, no `VIBE_ENABLED_TOOLS`) so Vibe's
+   * own builtin tools stay enabled.
    */
-  mcpServer?: BridgeMcpServer | undefined;
+  bridgeServerName?: string | undefined;
   cwd?: string | undefined;
   /** Debug log dir; defaults to `~/.pi/agent/logs/mistral-bridge/`. */
   logDir?: string;
@@ -1272,7 +1291,7 @@ export class VibeProcessPool {
       modelAlias,
       vibeAcpPath: this.options.vibeAcpPath,
       cwd: this.options.cwd,
-      mcpServer: this.options.mcpServer,
+      bridgeServerName: this.options.bridgeServerName,
       abortWatchdogMs: this.options.abortWatchdogMs,
       debug: this.options.debug,
       logDir: this.options.logDir ?? defaultDebugLogDir(),

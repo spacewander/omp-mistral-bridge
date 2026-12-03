@@ -478,7 +478,9 @@ describe('extension lifecycle wiring (session_start / session_shutdown)', () => 
       await waitFor(() => fake.spawns.length === 2, 'pool spawn');
       const poolEnv = fake.spawns[1].env;
       expect(poolEnv[VIBE_ENV.ACTIVE_MODEL]).toBe('devstral-small'); // default alias of option 1
-      expect(poolEnv[VIBE_ENV.MCP_SERVERS]).toBeDefined();
+      expect(poolEnv[VIBE_ENV.ENABLED_TOOLS]).toBeDefined();
+      // per-session ACP entries carry the endpoint/token: an env server would override them
+      expect(poolEnv[VIBE_ENV.MCP_SERVERS]).toBeUndefined();
 
       // session_shutdown disposes the pool (kills every child) — no orphans
       await handlers.get('session_shutdown')!({ type: 'session_shutdown', reason: 'quit' }, {});

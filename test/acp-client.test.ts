@@ -93,7 +93,7 @@ function makePool(
     processIdleTimeoutMs: opts.processIdleTimeoutMs ?? 600_000,
     abortWatchdogMs: opts.abortWatchdogMs ?? 5_000,
     debug: opts.debug ?? false,
-    mcpServer: MCP_SERVER,
+    bridgeServerName: MCP_SERVER.name,
     logDir,
     spawnChild: fake.spawnChild,
     onAnomaly: (message) => anomalies.push(message),
@@ -183,11 +183,9 @@ describe('VibeProcessPool: spawn, env, handshake, dispose', () => {
       expect(env[VIBE_ENV.ACTIVE_MODEL]).toBe('devstral-small');
       expect(env[VIBE_ENV.DEFAULT_APPROVAL_POLICY]).toBe('ask');
       expect(env[VIBE_ENV.ENABLE_AUTO_APPROVE]).toBe('false');
-      expect(JSON.parse(env[VIBE_ENV.ENABLED_TOOLS])).toEqual(['pi_pi__*', 'read_file']);
-      const mcpServers = JSON.parse(env[VIBE_ENV.MCP_SERVERS]) as any[];
-      expect(mcpServers).toHaveLength(1);
-      expect(mcpServers[0].name).toBe('pi');
-      expect(mcpServers[0].url).toBe(MCP_SERVER.url);
+      expect(JSON.parse(env[VIBE_ENV.ENABLED_TOOLS])).toEqual(['pi*_pi__*', 'read_file']);
+      // VIBE_MCP_SERVERS would override the per-session ACP entry whole
+      expect(VIBE_ENV.MCP_SERVERS in env).toBe(false);
       // the bridge never SETS a never-set key; an inherited VIBE_HOME passes through
       for (const key of NEVER_SET_ENV_KEYS) {
         if (key in process.env) expect(env[key]).toBe(process.env[key]);

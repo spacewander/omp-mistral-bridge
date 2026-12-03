@@ -16,6 +16,7 @@ import {
   type BridgeTool,
   type CreateMcpBridgeOptions,
   type McpBridge,
+  type McpBridgeSession,
   type ParkedCall,
 } from '../src/mcp-bridge.ts';
 
@@ -42,6 +43,8 @@ const TOOLS: readonly BridgeTool[] = [
 
 const bridges: McpBridge[] = [];
 const clients: Client[] = [];
+/** Pi session key of every single-session test. */
+const KEY = 'test-session';
 
 afterEach(async () => {
   for (const client of clients.splice(0)) await client.close().catch(() => {});
@@ -53,20 +56,40 @@ async function makeBridge(
   logLines?: string[]
 ): Promise<McpBridge> {
   const bridge = await createMcpBridge({
-    tools: TOOLS,
     batchWindowMs: 40,
     toolPreTimeoutMs: 1_000,
     ...options,
     logger: logLines ? (line) => logLines.push(line) : undefined,
   });
   bridges.push(bridge);
+  bridge.openSession(KEY);
+  bridge.setTools(KEY, TOOLS);
   return bridge;
 }
 
-/** Connects a real MCP client (fresh session) with the bridge's bearer token. */
-async function connect(bridge: McpBridge, token: string = bridge.token): Promise<Client> {
-  const transport = new StreamableHTTPClientTransport(new URL(bridge.url), {
+/** The default test Pi session's endpoint. */
+function sessionOf(bridge: McpBridge): McpBridgeSession {
+  return bridge.openSession(KEY);
+}
+
+/** Connects a real MCP client (fresh session) to the default test endpoint. */
+async function connect(
+  bridge: McpBridge,
+  token: string = sessionOf(bridge).token
+): Promise<Client> {
+  const transport = new StreamableHTTPClientTransport(new URL(sessionOf(bridge).url), {
     requestInit: { headers: { Authorization: `Bearer ${token}` } },
+  });
+  const client = new Client({ name: 'mcp-bridge-test', version: '0.0.0' }, { capabilities: {} });
+  await client.connect(transport);
+  clients.push(client);
+  return client;
+}
+
+/** Connects a real MCP client to ONE Pi session's endpoint with its own token. */
+async function connectSession(session: McpBridgeSession): Promise<Client> {
+  const transport = new StreamableHTTPClientTransport(new URL(session.url), {
+    requestInit: { headers: { Authorization: `Bearer ${session.token}` } },
   });
   const client = new Client({ name: 'mcp-bridge-test', version: '0.0.0' }, { capabilities: {} });
   await client.connect(transport);
@@ -77,7 +100,7 @@ async function connect(bridge: McpBridge, token: string = bridge.token): Promise
 /** Records every emitted batch; returns the live array. */
 function recordBatches(bridge: McpBridge): ParkedCall[][] {
   const batches: ParkedCall[][] = [];
-  bridge.onBatch((calls) => batches.push([...calls]));
+  bridge.onBatch((_key, calls) => batches.push([...calls]));
   return batches;
 }
 
@@ -134,38 +157,89 @@ describe('isAuthorizedToken', () => {
 describe('createMcpBridge', () => {
   it('serves on loopback with a random port and a per-session bearer token', async () => {
     const bridge = await makeBridge();
-    expect(bridge.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
-    expect(bridge.token).toMatch(/^[0-9a-f]{64}$/);
+    const session = sessionOf(bridge);
+    expect(session.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp\/[A-Za-z0-9_-]+$/);
+    expect(session.token).toMatch(/^[0-9a-f]{64}$/);
     expect(bridge.serverName).toBe('pi');
+  });
+
+  it('serves each Pi session its own endpoint, bearer token, tool set and batch stream', async () => {
+    const bridge = await makeBridge();
+    const sessionA = bridge.openSession('pi-a');
+    const sessionB = bridge.openSession('pi-b');
+    expect(sessionA.name).not.toBe(sessionB.name);
+    expect(sessionA.url).not.toBe(sessionB.url);
+    expect(sessionA.token).not.toBe(sessionB.token);
+    expect(sessionA.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp\/[A-Za-z0-9_-]+$/);
+    // the same Pi session returns the same endpoint and token
+    expect(bridge.openSession('pi-a')).toEqual(sessionA);
+
+    bridge.setTools('pi-a', [TOOLS[1]]); // echo only
+    bridge.setTools('pi-b', [TOOLS[0]]); // read only
+    const batches: Array<{ key: string; calls: readonly ParkedCall[] }> = [];
+    bridge.onBatch((key, calls) => batches.push({ key, calls: [...calls] }));
+
+    const clientA = await connectSession(sessionA);
+    const clientB = await connectSession(sessionB);
+    expect((await clientA.listTools()).tools.map((t) => t.name)).toEqual(['pi__echo']);
+    expect((await clientB.listTools()).tools.map((t) => t.name)).toEqual(['pi__read']);
+
+    // a tool served only to session B is unknown on session A's endpoint
+    const unknown = await clientA.callTool({ name: 'pi__read', arguments: { path: '/x' } });
+    expect(unknown.isError).toBe(true);
+    expect(textOf(unknown)).toContain('Unknown tool');
+
+    // a cross-session token is rejected even on a valid endpoint
+    const crossAuth = await rawPost(
+      sessionA.url,
+      { jsonrpc: '2.0', id: 1, method: 'ping' },
+      {
+        authorization: `Bearer ${sessionB.token}`,
+      }
+    );
+    expect(crossAuth.status).toBe(401);
+    await crossAuth.text();
+
+    // a parked call is delivered only to its own Pi session
+    const pending = clientA.callTool({ name: 'pi__echo', arguments: { text: 'a' } });
+    await waitFor(() => batches.length === 1, 'batch A');
+    expect(batches[0].key).toBe('pi-a');
+    const callId = batches[0].calls[0].callId;
+    bridge.deliverResults('pi-b', [{ callId, content: [{ type: 'text', text: 'wrong session' }] }]);
+    expect(bridge.isPending('pi-a', callId)).toBe(true);
+    bridge.deliverResults('pi-a', [{ callId, content: [{ type: 'text', text: 'ok' }] }]);
+    expect(bridge.isPending('pi-a', callId)).toBe(false);
+    expect(textOf(await pending)).toBe('ok');
   });
 
   it('answers 401 without/with a wrong token, counts them, and never logs the token', async () => {
     const lines: string[] = [];
     const bridge = await makeBridge({}, lines);
+    const session = sessionOf(bridge);
     const ping = { jsonrpc: '2.0', id: 1, method: 'ping' };
 
-    const noAuth = await rawPost(bridge.url, ping);
+    const noAuth = await rawPost(session.url, ping);
     expect(noAuth.status).toBe(401);
     await noAuth.text();
 
-    const wrong = await rawPost(bridge.url, ping, { authorization: 'Bearer wrong-token' });
+    const wrong = await rawPost(session.url, ping, { authorization: 'Bearer wrong-token' });
     expect(wrong.status).toBe(401);
     await wrong.text();
 
     // auth is checked before the method: even a GET without a token is a 401
-    const get = await fetch(bridge.url);
+    const get = await fetch(session.url);
     expect(get.status).toBe(401);
     await get.text();
 
     expect(bridge.stats.unauthorizedRequests).toBe(3);
 
     // the right token is accepted; a non-POST method with a valid token is a 405
-    const ok = await rawPost(bridge.url, ping, { authorization: `Bearer ${bridge.token}` });
+    const ok = await rawPost(session.url, ping, { authorization: `Bearer ${session.token}` });
     expect(ok.status).toBe(200);
     await ok.text();
-    const del = await fetch(bridge.url, {
+    const del = await fetch(session.url, {
       method: 'DELETE',
-      headers: { authorization: `Bearer ${bridge.token}` },
+      headers: { authorization: `Bearer ${session.token}` },
     });
     expect(del.status).toBe(405);
     await del.text();
@@ -177,14 +251,14 @@ describe('createMcpBridge', () => {
     const batches = recordBatches(bridge);
     const pending = client.callTool({ name: 'pi__echo', arguments: { text: 'x' } });
     await waitFor(() => batches.length === 1, 'batch');
-    bridge.deliverResults([
+    bridge.deliverResults(KEY, [
       { callId: batches[0][0].callId, content: [{ type: 'text', text: 'ok' }] },
     ]);
     await pending;
     await bridge.close();
 
     expect(lines.length).toBeGreaterThan(0);
-    for (const line of lines) expect(line).not.toContain(bridge.token);
+    for (const line of lines) expect(line).not.toContain(session.token);
     expect(lines.some((l) => l.includes('unauthorized'))).toBe(true);
   });
 
@@ -201,7 +275,7 @@ describe('createMcpBridge', () => {
         if (pulled >= total) controller.close();
       },
     });
-    const res = await fetch(bridge.url, {
+    const res = await fetch(sessionOf(bridge).url, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -224,12 +298,12 @@ describe('createMcpBridge', () => {
     const lines: string[] = [];
     const bridge = await makeBridge({}, lines);
     const postRaw = (payload: string): Promise<Response> =>
-      fetch(bridge.url, {
+      fetch(sessionOf(bridge).url, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
           accept: 'application/json, text/event-stream',
-          authorization: `Bearer ${bridge.token}`,
+          authorization: `Bearer ${sessionOf(bridge).token}`,
         },
         body: payload,
       });
@@ -270,7 +344,7 @@ describe('createMcpBridge', () => {
     expect(read?.description).toBe('Read a file');
     expect(read?.inputSchema).toEqual(TOOLS[0].parameters);
 
-    bridge.setTools([
+    bridge.setTools(KEY, [
       {
         name: 'write',
         description: 'Write a file',
@@ -295,7 +369,7 @@ describe('createMcpBridge', () => {
       const pending = client.callTool({ name: 'pi__echo', arguments: { text } });
       await waitFor(() => batches.length === expected, `batch ${expected}`);
       expect(batches[expected - 1]).toHaveLength(1);
-      bridge.deliverResults([
+      bridge.deliverResults(KEY, [
         {
           callId: batches[expected - 1][0].callId,
           content: [{ type: 'text', text: `done-${text}` }],
@@ -320,7 +394,7 @@ describe('createMcpBridge', () => {
     expect(call.args).toEqual({ path: '/tmp/x' });
     expect(call.callId).toMatch(/^[0-9a-f]{64}$/);
 
-    bridge.deliverResults([
+    bridge.deliverResults(KEY, [
       {
         callId: call.callId,
         content: [
@@ -356,7 +430,7 @@ describe('createMcpBridge', () => {
     ]);
 
     for (const call of batches[0]) {
-      bridge.deliverResults([
+      bridge.deliverResults(KEY, [
         {
           callId: call.callId,
           content: [{ type: 'text', text: `done-${(call.args as { text: string }).text}` }],
@@ -380,6 +454,7 @@ describe('createMcpBridge', () => {
     expect(batches[0]).toHaveLength(1);
     expect(batches[1]).toHaveLength(1);
     bridge.deliverResults(
+      KEY,
       batches.flat().map((c) => ({ callId: c.callId, content: [{ type: 'text', text: 'ok' }] }))
     );
     await Promise.all([first, second]);
@@ -398,12 +473,12 @@ describe('createMcpBridge', () => {
     expect(unprefixed.isError).toBe(true);
 
     // a tool removed via setTools is unknown as well
-    bridge.setTools([]);
+    bridge.setTools(KEY, []);
     const removed = await client.callTool({ name: 'pi__echo', arguments: { text: 'x' } });
     expect(removed.isError).toBe(true);
 
     // the server is still alive and serving afterwards
-    bridge.setTools(TOOLS);
+    bridge.setTools(KEY, TOOLS);
     const { tools } = await client.listTools();
     expect(tools).toHaveLength(2);
   });
@@ -421,7 +496,7 @@ describe('createMcpBridge', () => {
     expect(batches).toHaveLength(1);
     expect(batches[0]).toHaveLength(1);
 
-    bridge.deliverResults([
+    bridge.deliverResults(KEY, [
       { callId: batches[0][0].callId, content: [{ type: 'text', text: 'shared' }] },
     ]);
     const [r1, r2] = await Promise.all([p1, p2]);
@@ -437,7 +512,7 @@ describe('createMcpBridge', () => {
     const args = { text: 'once' };
     const pending = client.callTool({ name: 'pi__echo', arguments: args });
     await waitFor(() => batches.length === 1, 'batch');
-    bridge.deliverResults([
+    bridge.deliverResults(KEY, [
       { callId: batches[0][0].callId, content: [{ type: 'text', text: 'cached' }] },
     ]);
     const first = await pending;
@@ -457,16 +532,16 @@ describe('createMcpBridge', () => {
     const args = { text: 'turn' };
     const pending = client.callTool({ name: 'pi__echo', arguments: args });
     await waitFor(() => batches.length === 1, 'first batch');
-    bridge.deliverResults([
+    bridge.deliverResults(KEY, [
       { callId: batches[0][0].callId, content: [{ type: 'text', text: 'turn-1' }] },
     ]);
     expect(textOf(await pending)).toBe('turn-1');
 
-    bridge.newTurn();
+    bridge.newTurn(KEY);
     const pending2 = client.callTool({ name: 'pi__echo', arguments: args });
     await waitFor(() => batches.length === 2, 'second batch after newTurn');
     expect(batches[1][0].callId).not.toBe(batches[0][0].callId); // per-turn scope in the hash
-    bridge.deliverResults([
+    bridge.deliverResults(KEY, [
       { callId: batches[1][0].callId, content: [{ type: 'text', text: 'turn-2' }] },
     ]);
     expect(textOf(await pending2)).toBe('turn-2');
@@ -486,7 +561,7 @@ describe('createMcpBridge', () => {
     expect(textOf(result)).toContain('60 s');
 
     // a late deliverResults for the timed-out call is ignored and logged
-    bridge.deliverResults([
+    bridge.deliverResults(KEY, [
       { callId: batches[0][0].callId, content: [{ type: 'text', text: 'late' }] },
     ]);
     expect(lines.some((l) => l.includes('delivery_ignored'))).toBe(true);
@@ -510,7 +585,7 @@ describe('createMcpBridge', () => {
     const batches = recordBatches(bridge);
     const p2 = client.callTool({ name: 'pi__echo', arguments: { text: 'y' } });
     await waitFor(() => batches.length === 1, 'second batch');
-    bridge.deliverResults([
+    bridge.deliverResults(KEY, [
       { callId: batches[0][0].callId, content: [{ type: 'text', text: 'ok' }] },
     ]);
     const r2 = (await p2) as { content: Array<{ text?: string }> };
@@ -521,7 +596,6 @@ describe('createMcpBridge', () => {
 
   it('a throwing debug logger never breaks request handling', async () => {
     const bridge = await createMcpBridge({
-      tools: TOOLS,
       batchWindowMs: 40,
       toolPreTimeoutMs: 1_000,
       logger: () => {
@@ -529,13 +603,15 @@ describe('createMcpBridge', () => {
       },
     });
     bridges.push(bridge);
+    bridge.openSession(KEY);
+    bridge.setTools(KEY, TOOLS);
     const client = await connect(bridge);
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name).sort()).toEqual(['pi__echo', 'pi__read']);
     const batches = recordBatches(bridge);
     const pending = client.callTool({ name: 'pi__echo', arguments: { text: 'x' } });
     await waitFor(() => batches.length === 1, 'batch');
-    bridge.deliverResults([
+    bridge.deliverResults(KEY, [
       { callId: batches[0][0].callId, content: [{ type: 'text', text: 'ok' }] },
     ]);
     const result = (await pending) as { content: Array<{ text?: string }> };
@@ -558,7 +634,7 @@ describe('createMcpBridge', () => {
     await sleep(50); // still inside the window: queued, no batch yet
     expect(batches).toHaveLength(0);
 
-    bridge.releaseParked('turn abandoned (steering/rebuild)');
+    bridge.releaseParked(KEY, 'turn abandoned (steering/rebuild)');
 
     const [r1, r2] = await Promise.all([p1, p2]);
     expect(r1.isError).toBe(true);
@@ -570,7 +646,7 @@ describe('createMcpBridge', () => {
     expect(lines.filter((l) => l.includes('released_parked')).length).toBe(2);
 
     // a late delivery for a released call is ignored + logged
-    bridge.deliverResults([{ callId: 'unknown', content: [{ type: 'text', text: 'late' }] }]);
+    bridge.deliverResults(KEY, [{ callId: 'unknown', content: [{ type: 'text', text: 'late' }] }]);
     expect(lines.some((l) => l.includes('delivery_ignored'))).toBe(true);
   });
 
@@ -578,32 +654,32 @@ describe('createMcpBridge', () => {
     const bridge = await makeBridge({ toolPreTimeoutMs: 400, batchWindowMs: 30 });
     const client = await connect(bridge);
     const batches = recordBatches(bridge);
-    expect(bridge.isPending('unknown')).toBe(false);
+    expect(bridge.isPending(KEY, 'unknown')).toBe(false);
 
     // answered by Pi
     const delivered = client.callTool({ name: 'pi__echo', arguments: { text: 'delivered' } });
     await waitFor(() => batches.length === 1, 'first batch');
     const deliveredId = batches[0][0].callId;
-    expect(bridge.isPending(deliveredId)).toBe(true);
-    bridge.deliverResults([{ callId: deliveredId, content: [{ type: 'text', text: 'ok' }] }]);
-    expect(bridge.isPending(deliveredId)).toBe(false);
+    expect(bridge.isPending(KEY, deliveredId)).toBe(true);
+    bridge.deliverResults(KEY, [{ callId: deliveredId, content: [{ type: 'text', text: 'ok' }] }]);
+    expect(bridge.isPending(KEY, deliveredId)).toBe(false);
     await delivered;
 
     // answered by the pre-emptive timeout
     const timedOut = client.callTool({ name: 'pi__echo', arguments: { text: 'timed out' } });
     await waitFor(() => batches.length === 2, 'second batch');
     const timedOutId = batches[1][0].callId;
-    expect(bridge.isPending(timedOutId)).toBe(true);
+    expect(bridge.isPending(KEY, timedOutId)).toBe(true);
     expect((await timedOut).isError).toBe(true);
-    expect(bridge.isPending(timedOutId)).toBe(false);
+    expect(bridge.isPending(KEY, timedOutId)).toBe(false);
 
     // released when the turn is abandoned
     const released = client.callTool({ name: 'pi__echo', arguments: { text: 'released' } });
     await waitFor(() => batches.length === 3, 'third batch');
     const releasedId = batches[2][0].callId;
-    expect(bridge.isPending(releasedId)).toBe(true);
-    bridge.releaseParked('turn abandoned');
-    expect(bridge.isPending(releasedId)).toBe(false);
+    expect(bridge.isPending(KEY, releasedId)).toBe(true);
+    bridge.releaseParked(KEY, 'turn abandoned');
+    expect(bridge.isPending(KEY, releasedId)).toBe(false);
     expect((await released).isError).toBe(true);
   });
 
@@ -623,9 +699,9 @@ describe('createMcpBridge', () => {
     // the port is freed: new connections are refused
     await expect(
       rawPost(
-        bridge.url,
+        sessionOf(bridge).url,
         { jsonrpc: '2.0', id: 1, method: 'ping' },
-        { authorization: `Bearer ${bridge.token}` }
+        { authorization: `Bearer ${sessionOf(bridge).token}` }
       )
     ).rejects.toThrow();
   });

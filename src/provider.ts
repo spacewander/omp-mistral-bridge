@@ -75,6 +75,7 @@ import {
   type BridgeToolResult,
   type CreateMcpBridgeOptions,
   type McpBridge,
+  type McpBridgeSession,
   type ParkedCall,
 } from './mcp-bridge.ts';
 import {
@@ -92,7 +93,6 @@ import {
   renderDelta,
   renderTranscript,
 } from './transcript.ts';
-import type { BridgeMcpServer } from './vibe-protocol.ts';
 
 /** Options of {@link MistralProvider}. */
 export interface MistralProviderOptions {
@@ -326,10 +326,11 @@ export class MistralProvider {
 
   // ------------------------------------------------------------ resources
 
-  private bridgeServer(): BridgeMcpServer {
+  /** This Pi session's MCP endpoint (created on first use, stable across rebuilds). */
+  private bridgeSession(key: string): McpBridgeSession {
     const bridge = this.bridge;
     if (!bridge) throw new Error('internal error: bridge not created');
-    return { name: bridge.serverName, url: bridge.url, token: bridge.token };
+    return bridge.openSession(key);
   }
 
   /** Creates the per-Pi-session bridge + process pool if absent (lazy). */
@@ -371,18 +372,19 @@ export class MistralProvider {
         }
       : undefined;
     const createBridge = this.options.createBridge ?? createMcpBridge;
-    this.bridge = await createBridge({
+    const bridge = await createBridge({
       toolPreTimeoutMs: config.toolPreTimeoutMs,
       ...this.options.bridgeOptions,
       logger,
     });
-    this.bridge.onBatch((calls) => this.onBatch(calls));
+    this.bridge = bridge;
+    bridge.onBatch((key, calls) => this.onBatch(key, calls));
     this.pool = new VibeProcessPool({
       vibeAcpPath: config.vibeAcpPath,
       processIdleTimeoutMs: config.processIdleTimeoutMs,
       abortWatchdogMs: config.abortWatchdogMs,
       debug: config.debug,
-      mcpServer: this.bridgeServer(),
+      bridgeServerName: bridge.serverName,
       cwd: this.options.cwd,
       logDir,
       spawnChild: this.options.spawnChild,
@@ -494,8 +496,10 @@ export class MistralProvider {
     const bridge = this.bridge as McpBridge;
     const pool = this.pool as VibeProcessPool;
 
-    // Before each prompt push the current Pi tools into the bridge (ADR-0002).
-    bridge.setTools(tools.map(toBridgeTool));
+    // Before each prompt push this session's current Pi tools into its own
+    // bridge endpoint (ADR-0002): a concurrent auxiliary completion on another
+    // Pi session cannot replace them.
+    bridge.setTools(key, tools.map(toBridgeTool));
 
     const signal = options?.signal;
     if (signal?.aborted) {
@@ -527,23 +531,25 @@ export class MistralProvider {
       const results = decision.results
         .map((r) => toBridgeResult(batch, r))
         .filter((r): r is BridgeToolResult => r !== null);
-      bridge.deliverResults(results);
+      bridge.deliverResults(key, results);
       // New turn scope for the de-dup cache (ADR-0006): a call identical to one
       // of the answered calls must park again in this round and get the fresh
       // result, never the cached one. The turn number is part of the callId
       // hash, so callIds stay unique; repeats INSIDE one round still de-dup.
       // This also bounds the resolvedCache (no per-result retention forever).
-      bridge.newTurn();
+      bridge.newTurn(key);
       // a later wave of the same model step that arrived while the old turn
       // was parked becomes the next batch; calls the bridge no longer holds
       // (timed out or released) are skipped, their result would be discarded
-      const lateCalls = live.lateCalls.splice(0).filter((call) => bridge.isPending(call.callId));
+      const lateCalls = live.lateCalls
+        .splice(0)
+        .filter((call) => bridge.isPending(key, call.callId));
       if (lateCalls.length > 0) this.emitBatch(live, lateCalls);
       return; // the existing consume loop finishes this stream
     }
 
     // rebuild + delta start a new user turn on the bridge (ADR-0006 de-dup scope)
-    bridge.newTurn();
+    bridge.newTurn(key);
 
     if (decision.flow === 'delta') {
       const live = this.live.get(key);
@@ -588,7 +594,7 @@ export class MistralProvider {
       // (AGENTS.md §15). This prevents a late tool call from the abandoned
       // turn being attributed to the new stream.
       const bridge = this.bridge as McpBridge;
-      bridge.releaseParked('turn abandoned: steering or model switch (ADR-0003)');
+      bridge.releaseParked(key, 'turn abandoned: steering or model switch (ADR-0003)');
       await existing.session.cancel().catch(() => {});
       await existing.session.close().catch(() => {});
     }
@@ -598,7 +604,7 @@ export class MistralProvider {
     const proc = await pool.get(modelAlias);
     const session = await proc.newSession({
       cwd: this.options.cwd,
-      mcpServer: this.bridgeServer(),
+      mcpServer: this.bridgeSession(key),
     });
     state.acpSessionId = session.sessionId;
     // the state now belongs to the NEW model alias, so later calls on the same
@@ -844,59 +850,39 @@ export class MistralProvider {
   // ------------------------------------------------------------ batch (park)
 
   /**
-   * A batch of parked MCP calls. MCP calls carry no ACP session id, so the
-   * origin prompt has to be inferred from the live-turn state:
+   * A batch of parked MCP calls, tagged with the Pi session whose endpoint
+   * received them (each ACP session has its own bridge endpoint + token, so
+   * attribution is exact and needs no heuristic):
    *
-   * - exactly one running prompt with an open stream: the batch becomes that
-   *   turn's Pi toolCall blocks, the stream ends with `toolUse`, the ACP
+   * - the session's prompt still runs with an open stream: the batch becomes
+   *   that turn's Pi toolCall blocks, the stream ends with `toolUse`, the ACP
    *   prompt stays parked until the next `streamSimple` delivers the
-   *   toolResults (ADR-0002). A prompt parked on a batch is blocked awaiting
-   *   its results and cannot start new calls, so a single running prompt is
-   *   the caller even when parked prompts exist (the omp flow: a subagent
-   *   turn runs while the main session's prompt is parked on the batch that
-   *   spawned it).
-   * - no running prompt and exactly one prompt parked on a batch: a later
-   *   wave of the same model step, queued on that parked prompt and emitted
-   *   by the continue branch.
-   * - anything else (several running prompts — e.g. parallel omp subagents —
-   *   or nothing live): the batch is dropped with an anomaly. The calls stay
-   *   parked and are answered by the pre-emptive tool timeout
-   *   (toolPreTimeoutMs, ADR-0006) — never left hanging, and never emitted
-   *   into a turn that may not be the caller's.
+   *   toolResults (ADR-0002);
+   * - the session's prompt already parked on a batch: a later wave of the
+   *   same model step, queued on that parked prompt and emitted by the
+   *   continue branch;
+   * - otherwise: the batch is dropped with an anomaly. The calls stay parked
+   *   and are answered by the pre-emptive tool timeout (toolPreTimeoutMs,
+   *   ADR-0006) — never left hanging, and never emitted into a turn that may
+   *   not be the caller's.
    */
-  private onBatch(calls: readonly ParkedCall[]): void {
-    const running = [...this.live.values()].filter((l) => !l.prompt.isSettled && !l.current.ended);
-    if (running.length === 1) {
-      this.emitBatch(running[0], calls);
+  private onBatch(key: string, calls: readonly ParkedCall[]): void {
+    const live = this.live.get(key);
+    if (live && !live.prompt.isSettled && !live.current.ended) {
+      this.emitBatch(live, calls);
       return;
     }
-    if (running.length === 0) {
-      // MCP calls carry no ACP session id, so a late wave is attributed only
-      // when exactly one prompt is parked on a batch
-      const parked = [...this.live.values()].filter(
-        (l) =>
-          !l.prompt.isSettled &&
-          l.current.ended &&
-          l.state.pendingToolBatch !== null &&
-          l.state.pendingToolBatch.length > 0
-      );
-      if (parked.length === 1) {
-        parked[0].lateCalls.push(...calls);
-        return;
-      }
-      // No running prompt to attach the batch to (e.g. a late call after the
-      // prompt settled, after a steering rebuild released the parked calls, or
-      // with several parked prompts). The calls stay parked in the bridge and
-      // are answered by the pre-emptive tool timeout (toolPreTimeoutMs, ~55 s
-      // against Vibe's 60 s per-turn budget, ADR-0006) — never left hanging.
-      this.anomaly(`MCP batch of ${calls.length} call(s) with no running ACP prompt — dropped`);
+    if (
+      live &&
+      !live.prompt.isSettled &&
+      live.state.pendingToolBatch !== null &&
+      live.state.pendingToolBatch.length > 0
+    ) {
+      live.lateCalls.push(...calls);
       return;
     }
-    // Several prompts are streaming at once (e.g. parallel omp subagents on
-    // the same provider): the batch can belong to any of them, and emitting
-    // it into a guessed stream would corrupt that turn.
     this.anomaly(
-      `MCP batch of ${calls.length} call(s) with ${running.length} running ACP prompt(s) — attribution ambiguous, dropped`
+      `MCP batch of ${calls.length} call(s) for a Pi session with no open or parked ACP prompt — dropped`
     );
   }
 

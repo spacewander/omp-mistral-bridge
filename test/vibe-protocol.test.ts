@@ -9,9 +9,7 @@ import {
   buildEnabledToolsEnvValue,
   buildEnabledToolsGlobs,
   buildBridgeToolMetaPrefix,
-  buildMcpDisplayNamePrefix,
   buildProviderProcessEnv,
-  buildVibeMcpServersEnvValue,
   DISABLE_AUTO_APPROVE,
   EXT_NOTIFICATION_CONFIG_CHANGED,
   NEVER_SET_ENV_KEYS,
@@ -80,14 +78,16 @@ describe('allowlist glob builder (VIBE_ENABLED_TOOLS)', () => {
     expect(PROVIDER_ENABLED_BUILTIN_TOOLS).toEqual(['read_file']);
   });
 
-  it('builds ["<server>_pi__*", "read_file"] from the MCP server name (ADR-0011)', () => {
-    expect(buildEnabledToolsGlobs('pi')).toEqual(['pi_pi__*', 'read_file']);
-    expect(buildEnabledToolsGlobs('bridge')).toEqual(['bridge_pi__*', 'read_file']);
+  it('builds ["<base>*_pi__*", "read_file"]: the glob must cover the per-session server names (ADR-0011)', () => {
+    expect(buildEnabledToolsGlobs('pi')).toEqual(['pi*_pi__*', 'read_file']);
+    expect(buildEnabledToolsGlobs('bridge')).toEqual(['bridge*_pi__*', 'read_file']);
+    // a per-session server name (`pi_1a2b3c4d`) and its published display name
+    expect(buildEnabledToolsGlobs('pi')[0]).toMatch(/^pi.*_pi__\*$/);
   });
 
   it('serializes the globs as a JSON array env value', () => {
-    expect(buildEnabledToolsEnvValue('pi')).toBe('["pi_pi__*","read_file"]');
-    expect(JSON.parse(buildEnabledToolsEnvValue('pi'))).toEqual(['pi_pi__*', 'read_file']);
+    expect(buildEnabledToolsEnvValue('pi')).toBe('["pi*_pi__*","read_file"]');
+    expect(JSON.parse(buildEnabledToolsEnvValue('pi'))).toEqual(['pi*_pi__*', 'read_file']);
   });
 });
 
@@ -101,37 +101,32 @@ describe('MCP server wiring', () => {
     });
   });
 
-  it('builds the VIBE_MCP_SERVERS env value: streamable-http + static bearer, no tool_timeout_sec', () => {
-    const parsed = JSON.parse(buildVibeMcpServersEnvValue(MCP_SERVER)) as unknown[];
-    expect(parsed).toEqual([
-      {
-        transport: 'streamable-http',
-        name: 'pi',
-        url: 'http://127.0.0.1:4711/mcp',
-        auth: { type: 'static', headers: { Authorization: 'Bearer test-token' } },
-      },
-    ]);
-    // Paid run (prompt 1): the hardcoded 60 s program budget fires before any
-    // per-server tool_timeout_sec, so the bridge must not set one.
-    expect('tool_timeout_sec' in (parsed[0] as object)).toBe(false);
+  it('never sets VIBE_MCP_SERVERS in provider mode: an env server overrides the per-session ACP entry whole', () => {
+    const env = buildProviderProcessEnv({ modelAlias: 'm', bridgeServerName: 'pi' });
+    expect(VIBE_ENV.MCP_SERVERS in env).toBe(false);
   });
 });
 
 describe('provider-mode process env (ADR-0006 / ADR-0007)', () => {
-  it('sets exactly the five VIBE_* vars with the verified values', () => {
-    const env = buildProviderProcessEnv({ modelAlias: 'devstral-small', mcpServer: MCP_SERVER });
-    expect(Object.keys(env).sort()).toEqual(Object.values(VIBE_ENV).sort() as unknown as string[]);
+  it('sets exactly the four VIBE_* vars with the verified values', () => {
+    const env = buildProviderProcessEnv({
+      modelAlias: 'devstral-small',
+      bridgeServerName: 'pi',
+    });
+    const expectedKeys = Object.values(VIBE_ENV).filter((key) => key !== VIBE_ENV.MCP_SERVERS);
+    expect(Object.keys(env).sort()).toEqual(expectedKeys.sort() as unknown as string[]);
     expect(env[VIBE_ENV.ACTIVE_MODEL]).toBe('devstral-small');
     expect(env[VIBE_ENV.DEFAULT_APPROVAL_POLICY]).toBe('ask');
     expect(env[VIBE_ENV.DEFAULT_APPROVAL_POLICY]).toBe(APPROVAL_POLICY_ASK);
     expect(env[VIBE_ENV.ENABLE_AUTO_APPROVE]).toBe('false');
     expect(env[VIBE_ENV.ENABLE_AUTO_APPROVE]).toBe(DISABLE_AUTO_APPROVE);
-    expect(env[VIBE_ENV.ENABLED_TOOLS]).toBe('["pi_pi__*","read_file"]');
-    expect(JSON.parse(env[VIBE_ENV.MCP_SERVERS])).toHaveLength(1);
+    expect(env[VIBE_ENV.ENABLED_TOOLS]).toBe('["pi*_pi__*","read_file"]');
+    // env-configured MCP servers would override the per-session ACP entries
+    expect(VIBE_ENV.MCP_SERVERS in env).toBe(false);
   });
 
   it('never contains a forbidden env key (VIBE_HOME)', () => {
-    const env = buildProviderProcessEnv({ modelAlias: 'm', mcpServer: MCP_SERVER });
+    const env = buildProviderProcessEnv({ modelAlias: 'm', bridgeServerName: 'pi' });
     for (const key of NEVER_SET_ENV_KEYS) {
       expect(key in env).toBe(false);
     }
@@ -245,7 +240,7 @@ describe('sanitizeInheritedEnv (AGENTS.md §15: no inherited VIBE_* reaches the 
   });
 
   it('keeps the buildProviderProcessEnv invariant: its output never contains VIBE_HOME', () => {
-    const env = buildProviderProcessEnv({ modelAlias: 'm', mcpServer: MCP_SERVER });
+    const env = buildProviderProcessEnv({ modelAlias: 'm', bridgeServerName: 'pi' });
     expect(env).not.toHaveProperty(VIBE_HOME_ENV_KEY);
     for (const key of NEVER_SET_ENV_KEYS) expect(env).not.toHaveProperty(key);
   });
@@ -257,14 +252,13 @@ describe('bridge tool _meta.tool_name prefix (3.1.4 wire form)', () => {
     expect(PI_TOOL_PREFIX).toBe('pi__');
   });
 
-  it('builds mcp_<server>.pi__ from the MCP server name, normalizing the name like Vibe', () => {
+  it('builds the mcp_<base> prefix from the server base name, normalizing it like Vibe', () => {
     // observed on the wire (spikes/out/*-acp-raw.jsonl): "tool_name":"mcp_pi.pi__echo"
-    expect(buildBridgeToolMetaPrefix('pi')).toBe('mcp_pi.pi__');
-    expect(buildBridgeToolMetaPrefix('pislow')).toBe('mcp_pislow.pi__');
+    // per-session servers extend it: "mcp_pi_1a2b3c4d.pi__echo"
+    expect(buildBridgeToolMetaPrefix('pi')).toBe('mcp_pi');
+    expect(buildBridgeToolMetaPrefix('pislow')).toBe('mcp_pislow');
     // Vibe normalizes the server name ([^A-Za-z0-9_-] → _) in display names
-    expect(buildBridgeToolMetaPrefix('my server')).toBe('mcp_my_server.pi__');
-    expect(buildMcpDisplayNamePrefix('pi')).toBe('mcp_pi.');
-    expect(buildMcpDisplayNamePrefix('my server')).toBe('mcp_my_server.');
+    expect(buildBridgeToolMetaPrefix('my server')).toBe('mcp_my_server');
   });
 });
 

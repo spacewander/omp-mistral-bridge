@@ -67,16 +67,13 @@ export const VIBE_ENV = Object.freeze({
    */
   ENABLED_TOOLS: 'VIBE_ENABLED_TOOLS',
   /**
-   * JSON array of env-configured MCP servers; the bridge server as a
-   * streamable-http entry with static bearer auth (shape verified by run
-   * `s3-envmcp`: discovered with the bearer header, 0 unauthorized). The
-   * bridge does NOT set `tool_timeout_sec` here: paid run prompt 1 proved the
-   * hardcoded 60 s program budget (`max_elapsed_ms=60_000`,
-   * `app_server/_runtime.py:2226`) cancels every MCP tool call first, for
-   * ACP-supplied and env-configured servers alike, so a per-server timeout
-   * never extends it. Env-configured servers override same-named ACP
-   * `mcpServers` entries whole (`vibe_schema.py:1068-1072`) — the bridge uses
-   * one server name for both.
+   * JSON array of env-configured MCP servers (verified by run `s3-envmcp`:
+   * discovered with the bearer header, 0 unauthorized). The bridge NEVER sets
+   * this in provider mode: env-configured servers override same-named ACP
+   * `mcpServers` entries whole (`vibe_schema.py:1068-1072`), and each Pi
+   * session needs its own server name, endpoint and bearer token, so the
+   * per-session ACP `session/new` entries must win. Pinned as a key the
+   * bridge does not set, so a regression fails loudly.
    */
   MCP_SERVERS: 'VIBE_MCP_SERVERS',
 } as const);
@@ -144,24 +141,26 @@ export const PI_TOOL_PREFIX = 'pi__';
 export const MCP_DISPLAY_NAME_PREFIX = 'mcp_';
 
 /**
- * The `mcp_<server>.` display-name prefix for a given MCP server (Vibe
- * normalizes the server name, `[^A-Za-z0-9_-]` → `_`, in display names).
+ * Vibe normalizes a server name in display names: `[^A-Za-z0-9_-]` → `_`
+ * (research doc "ACP mcpServers"). The bridge applies the same rule to the
+ * base name so ACP entries, display names, tool-command names and the
+ * `VIBE_ENABLED_TOOLS` glob all use one spelling.
  */
-export function buildMcpDisplayNamePrefix(mcpServerName: string): string {
-  const normalized = mcpServerName.replace(/[^A-Za-z0-9_-]/g, '_');
-  return `${MCP_DISPLAY_NAME_PREFIX}${normalized}.`;
+export function normalizeMcpServerName(mcpServerName: string): string {
+  return mcpServerName.replace(/[^A-Za-z0-9_-]/g, '_');
 }
 
 /**
- * The prefix of `tool_call._meta.tool_name` for tools of the bridge's own
- * MCP server (3.1.4 wire form): `mcp_<server>.pi__<tool>`. Vibe normalizes
- * the server name in display names (`[^A-Za-z0-9_-]` → `_`, research doc
- * "ACP mcpServers"), so the prefix uses the normalized name. Used to map
- * `session/request_permission` toolCallIds to bridge tools (ADR-0006) — a
- * `pi__`-prefixed tool of any OTHER server must not match.
+ * The prefix shared by every bridge tool's `tool_call._meta.tool_name`
+ * (3.1.4 wire form `mcp_<server>.pi__<tool>`): `mcp_<normalized-base>`. Each
+ * Pi session serves under its own server name `<base>_<suffix>`, so the full
+ * meta name is `mcp_<base>_<suffix>.pi__<tool>` — the caller must also check
+ * the `.<pi__>` tail. Used to map `session/request_permission` toolCallIds to
+ * bridge tools (ADR-0006) — a `pi__`-prefixed tool of any OTHER server must
+ * not match.
  */
 export function buildBridgeToolMetaPrefix(mcpServerName: string): string {
-  return `${buildMcpDisplayNamePrefix(mcpServerName)}${PI_TOOL_PREFIX}`;
+  return `${MCP_DISPLAY_NAME_PREFIX}${normalizeMcpServerName(mcpServerName)}`;
 }
 
 /**
@@ -178,15 +177,19 @@ export function buildBridgeToolMetaPrefix(mcpServerName: string): string {
 export const PROVIDER_ENABLED_BUILTIN_TOOLS = ['read_file'] as const;
 
 /**
- * The `VIBE_ENABLED_TOOLS` globs for provider mode: the bridge's own MCP
- * server publishes each Pi tool as `pi__<tool>`, so the published display name
- * is `{server}_pi__<tool>` and its glob is `<server>_pi__*` (the paid run used
- * the looser `["pi_*","pislow_*"]`; the tighter glob matches exactly the
- * `pi__` prefix). The {@link PROVIDER_ENABLED_BUILTIN_TOOLS} follow by plain
- * name: `["<server>_pi__*", "read_file"]` (ADR-0011).
+ * The `VIBE_ENABLED_TOOLS` globs for provider mode: every Pi session's server
+ * is named `<base>_<suffix>` and publishes each Pi tool as `pi__<tool>`, so
+ * the published display name is `{server}_pi__<tool>` and the glob is
+ * `<base>*_pi__*` (the paid run used the looser `["pi_*","pislow_*"]`). The
+ * glob is process-wide, the server names are per ACP session, hence the `*`.
+ * The {@link PROVIDER_ENABLED_BUILTIN_TOOLS} follow by plain name:
+ * `["<base>*_pi__*", "read_file"]` (ADR-0011).
  */
 export function buildEnabledToolsGlobs(mcpServerName: string): string[] {
-  return [`${mcpServerName}_${PI_TOOL_PREFIX}*`, ...PROVIDER_ENABLED_BUILTIN_TOOLS];
+  return [
+    `${normalizeMcpServerName(mcpServerName)}*_${PI_TOOL_PREFIX}*`,
+    ...PROVIDER_ENABLED_BUILTIN_TOOLS,
+  ];
 }
 
 /** Serializes the allowlist globs as the JSON-array env value. */
@@ -219,22 +222,6 @@ export function buildAcpMcpServerEntry(server: BridgeMcpServer): McpServer {
   };
 }
 
-/**
- * Value for `VIBE_MCP_SERVERS`: the same bridge server as an env-configured
- * streamable-http entry with static bearer auth. `tool_timeout_sec` is
- * deliberately absent — see {@link VIBE_ENV}.MCP_SERVERS.
- */
-export function buildVibeMcpServersEnvValue(server: BridgeMcpServer): string {
-  return JSON.stringify([
-    {
-      transport: 'streamable-http',
-      name: server.name,
-      url: server.url,
-      auth: { type: 'static', headers: { Authorization: `Bearer ${server.token}` } },
-    },
-  ]);
-}
-
 export interface ProviderProcessEnvParams {
   /**
    * Model alias for `VIBE_ACTIVE_MODEL`, taken from the session's `model`
@@ -244,11 +231,13 @@ export interface ProviderProcessEnvParams {
    */
   modelAlias?: string | undefined;
   /**
-   * The bridge MCP server of the owning Pi session. Omit for a discovery-only
-   * process: no `VIBE_ENABLED_TOOLS` / `VIBE_MCP_SERVERS` are set and
+   * Base name of the per-session bridge MCP servers (`<base>_<suffix>`). Omit
+   * for a discovery-only process: no `VIBE_ENABLED_TOOLS` is set and
    * `session/new` gets `mcpServers: []`, so the process serves no Pi tools.
+   * `VIBE_MCP_SERVERS` is never set: per-session ACP entries carry the
+   * endpoint and token (see {@link VIBE_ENV}.MCP_SERVERS).
    */
-  mcpServer?: BridgeMcpServer | undefined;
+  bridgeServerName?: string | undefined;
 }
 
 /**
@@ -260,8 +249,8 @@ export interface ProviderProcessEnvParams {
  * fire. The bridge layers this over {@link sanitizeInheritedEnv} of the
  * inherited `process.env`, never over the raw environment.
  *
- * `VIBE_ACTIVE_MODEL` / `VIBE_ENABLED_TOOLS` / `VIBE_MCP_SERVERS` are only set
- * when the corresponding param is present (discovery spawns without them).
+ * `VIBE_ACTIVE_MODEL` / `VIBE_ENABLED_TOOLS` are only set when the
+ * corresponding param is present (discovery spawns without them).
  */
 export function buildProviderProcessEnv(params: ProviderProcessEnvParams): Record<string, string> {
   const env: Record<string, string> = {
@@ -269,10 +258,8 @@ export function buildProviderProcessEnv(params: ProviderProcessEnvParams): Recor
     [VIBE_ENV.ENABLE_AUTO_APPROVE]: DISABLE_AUTO_APPROVE,
   };
   if (params.modelAlias !== undefined) env[VIBE_ENV.ACTIVE_MODEL] = params.modelAlias;
-  if (params.mcpServer !== undefined) {
-    env[VIBE_ENV.ENABLED_TOOLS] = buildEnabledToolsEnvValue(params.mcpServer.name);
-    env[VIBE_ENV.MCP_SERVERS] = buildVibeMcpServersEnvValue(params.mcpServer);
-  }
+  if (params.bridgeServerName !== undefined)
+    env[VIBE_ENV.ENABLED_TOOLS] = buildEnabledToolsEnvValue(params.bridgeServerName);
   return env;
 }
 

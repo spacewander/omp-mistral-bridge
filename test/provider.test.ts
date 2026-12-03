@@ -186,7 +186,7 @@ function makeProvider(
   let bridge: McpBridge | null = null;
   let bridgeCount = 0;
   let batchCount = 0;
-  let client: Client | null = null;
+  const clientsByUrl = new Map<string, Client>();
   const provider = new MistralProvider({
     config: { ...CONFIG, ...configOverrides },
     cwd: CWD,
@@ -199,9 +199,9 @@ function makeProvider(
       const created = await createMcpBridge({ batchWindowMs: 30, ...options });
       const registerBatchHandler = created.onBatch.bind(created);
       created.onBatch = (handler) =>
-        registerBatchHandler((calls) => {
+        registerBatchHandler((key, calls) => {
           batchCount += 1;
-          handler(calls);
+          handler(key, calls);
         });
       bridge = created;
       bridges.push(created);
@@ -219,13 +219,26 @@ function makeProvider(
     bridgeCount: () => bridgeCount,
     batchCount: () => batchCount,
     mcpClient: async () => {
+      // Play Vibe: talk to the bridge endpoint of the most recent
+      // `session/new` (each Pi session gets its own URL + token).
+      const entries = fake.agents
+        .flatMap((a) => a.recorded)
+        .filter((r) => r.method === 'session/new')
+        .flatMap((r) => {
+          // the fake records `params` as `any`; narrow instead of casting
+          const servers: unknown = r.params?.mcpServers;
+          return Array.isArray(servers) ? servers : [];
+        });
+      const entry = entries.at(-1);
+      if (!entry) throw new Error('no bridge mcpServers entry in session/new yet');
+      let client = clientsByUrl.get(entry.url);
       if (!client) {
-        const b = bridge!;
-        const transport = new StreamableHTTPClientTransport(new URL(b.url), {
-          requestInit: { headers: { Authorization: `Bearer ${b.token}` } },
+        const transport = new StreamableHTTPClientTransport(new URL(entry.url), {
+          requestInit: { headers: { Authorization: entry.headers[0]?.value ?? '' } },
         });
         client = new Client({ name: 'fake-vibe-mcp', version: '0.0.0' }, { capabilities: {} });
         await client.connect(transport);
+        clientsByUrl.set(entry.url, client);
         clients.push(client);
       }
       return client;
@@ -985,16 +998,17 @@ describe('MistralProvider.streamSimple: late MCP call waves while a batch is par
     }
   });
 
-  it('keeps the anomaly + drop when the late wave cannot be attributed to exactly one parked prompt', async () => {
+  it('attributes a late wave to its own Pi session even while another session is parked (per-session endpoints)', async () => {
     const lateWave = gate();
     let promptCount = 0;
     const h = makeProvider({
-      promptScript: async () => {
+      promptScript: async (params) => {
         promptCount += 1;
-        const own = `parked-${promptCount}`;
         const client = await h.mcpClient();
-        const calls = [client.callTool({ name: 'pi__echo', arguments: { text: own } })];
-        if (promptCount === 1) {
+        const calls = [
+          client.callTool({ name: 'pi__echo', arguments: { text: `parked-${promptCount}` } }),
+        ];
+        if (params.sessionId === 'sess-1') {
           await lateWave.opened;
           calls.push(client.callTool({ name: 'pi__echo', arguments: { text: 'late' } }));
         }
@@ -1003,7 +1017,8 @@ describe('MistralProvider.streamSimple: late MCP call waves while a batch is par
       },
     });
     try {
-      // two Pi sessions, each with a parked batch: a late call is ambiguous
+      // both Pi sessions park their first batch; the late wave belongs to
+      // session one through its own endpoint, not to a guessed prompt
       const first = await collectStream(
         h.provider.streamSimple(MODEL, contextOf([user('one')]), { sessionId: 'pi-1' })
       );
@@ -1015,15 +1030,58 @@ describe('MistralProvider.streamSimple: late MCP call waves while a batch is par
 
       lateWave.open();
       await waitFor(() => h.batchCount() === 3, 'late batch');
-      expect(h.anomalies).toEqual(['MCP batch of 1 call(s) with no running ACP prompt — dropped']);
+
+      // answering session one's first call emits its late wave as the next
+      // toolUse batch on the same stream
+      const callA = first.message.content.find((b) => b.type === 'toolCall');
+      if (callA?.type !== 'toolCall') throw new Error('expected a toolCall');
+      const third = await collectStream(
+        h.provider.streamSimple(
+          MODEL,
+          contextOf([user('one'), first.message, toolResult(callA.id, 'echo', 'A')]),
+          { sessionId: 'pi-1' }
+        )
+      );
+      expect(third.message.stopReason).toBe('toolUse');
+      const late = third.message.content.find((b) => b.type === 'toolCall');
+      if (late?.type !== 'toolCall') throw new Error('expected the late toolCall');
+      expect(late.name).toBe('echo');
+      expect(late.arguments).toEqual({ text: 'late' });
+
+      // finish both sessions: the parked prompts resume on their own batches
+      const fourth = await collectStream(
+        h.provider.streamSimple(
+          MODEL,
+          contextOf([
+            user('one'),
+            first.message,
+            toolResult(callA.id, 'echo', 'A'),
+            third.message,
+            toolResult(late.id, 'echo', 'L'),
+          ]),
+          { sessionId: 'pi-1' }
+        )
+      );
+      expect(fourth.message.stopReason).toBe('stop');
+      const callTwo = second.message.content.find((b) => b.type === 'toolCall');
+      if (callTwo?.type !== 'toolCall') throw new Error('expected session two toolCall');
+      const fifth = await collectStream(
+        h.provider.streamSimple(
+          MODEL,
+          contextOf([user('two'), second.message, toolResult(callTwo.id, 'echo', 'T')]),
+          { sessionId: 'pi-2' }
+        )
+      );
+      expect(fifth.message.stopReason).toBe('stop');
+      expect(h.anomalies).toEqual([]);
     } finally {
       await h.provider.dispose();
     }
   });
 
-  it('drops a batch while two ACP prompts run concurrently: attribution is ambiguous, neither turn receives a foreign toolCall', async () => {
+  it('routes a concurrent session batch to its own ACP session: no turn receives a foreign toolCall', async () => {
     const gateOne = gate();
-    let callTimedOut = false;
+    let callTimedOut: boolean | null = null;
     let promptCount = 0;
     const h = makeProvider(
       {
@@ -1064,14 +1122,26 @@ describe('MistralProvider.streamSimple: late MCP call waves while a batch is par
         h.provider.streamSimple(MODEL, contextOf([user('two')]), { sessionId: 'pi-2' })
       );
       await waitFor(() => h.batchCount() === 1, 'batch fired');
-      await waitFor(() => h.anomalies.length === 1, 'ambiguity anomaly');
-      expect(h.anomalies[0]).toBe(
-        'MCP batch of 1 call(s) with 2 running ACP prompt(s) — attribution ambiguous, dropped'
-      );
+      expect(h.anomalies).toEqual([]);
       const messageTwo = await two;
-      expect(callTimedOut).toBe(true); // the pre-emptive timeout answered the parked call
-      expect(messageTwo.message.stopReason).toBe('stop');
-      expect(messageTwo.message.content).toEqual([{ type: 'text', text: 'two done' }]);
+      expect(callTimedOut).toBeNull(); // still parked: answered by Pi, not the timeout
+      expect(messageTwo.message.stopReason).toBe('toolUse');
+      const callTwo = messageTwo.message.content.find((b) => b.type === 'toolCall');
+      if (callTwo?.type !== 'toolCall') throw new Error('expected session two toolCall');
+      expect(callTwo.name).toBe('echo');
+      expect(callTwo.arguments).toEqual({ text: 'from two' });
+
+      // Pi answers: the continuation resumes session two's own parked prompt
+      const three = await collectStream(
+        h.provider.streamSimple(
+          MODEL,
+          contextOf([user('two'), messageTwo.message, toolResult(callTwo.id, 'echo', 'ok')]),
+          { sessionId: 'pi-2' }
+        )
+      );
+      expect(callTimedOut).toBe(false);
+      expect(three.message.stopReason).toBe('stop');
+      expect(three.message.content).toEqual([{ type: 'text', text: 'two done' }]);
       gateOne.open();
       const messageOne = await one;
       expect(messageOne.stopReason).toBe('stop');
@@ -1125,6 +1195,44 @@ describe('MistralProvider.streamSimple: late MCP call waves while a batch is par
       expect(call.name).toBe('echo');
       expect(call.arguments).toEqual({ text: 'from two' });
       expect(h.anomalies).toEqual([]);
+    } finally {
+      await h.provider.dispose();
+    }
+  });
+
+  it('a concurrent tool-less completion (title generator) must not clear another Pi session’s tools', async () => {
+    const mainPrompt = gate();
+    const h = makeProvider({
+      promptScript: async (_params, _agent, fake) => {
+        // the main session's prompt parks here while the title completion runs
+        if (fake.promptCount === 1) await mainPrompt.opened;
+        return { stopReason: 'end_turn' };
+      },
+    });
+    try {
+      const mainStream = h.provider.streamSimple(MODEL, contextOf([user('hi')]), {
+        sessionId: 'pi-1',
+      });
+      await waitFor(() => h.prompts().length === 1, 'main prompt');
+      const client = await h.mcpClient();
+      expect((await client.listTools()).tools.map((t) => t.name)).toEqual(['pi__echo']);
+
+      // an auxiliary completion without tools, on its own Pi session (the
+      // omp title generator goes through the same provider instance)
+      const title = await collectStream(
+        h.provider.streamSimple(
+          MODEL,
+          normalizeContext({ systemPrompt: 'title', messages: [user('title me')] }),
+          { sessionId: 'title-1' }
+        )
+      );
+      expect(title.message.stopReason).toBe('stop');
+
+      // the main session's endpoint still serves its tools
+      expect((await client.listTools()).tools.map((t) => t.name)).toEqual(['pi__echo']);
+
+      mainPrompt.open();
+      await collectStream(mainStream);
     } finally {
       await h.provider.dispose();
     }
@@ -2133,7 +2241,7 @@ describe('MistralProvider: openSession and the no-live batch anomaly', () => {
       const client = await h.mcpClient();
       const pending = client.callTool({ name: 'pi__echo', arguments: { text: 'orphan' } });
       await waitFor(
-        () => h.anomalies.some((a) => a.includes('no running ACP prompt')),
+        () => h.anomalies.some((a) => a.includes('no open or parked ACP prompt')),
         'no-live batch anomaly'
       );
       const orphan = (await pending) as { isError?: boolean };
