@@ -5,10 +5,20 @@
 # Wired by `npm run prepare` (git config core.hooksPath .githooks).
 # Local dry run without pushing: npm run secret-scan  (--staged-only)
 hook_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+repo_dir=$(dirname -- "$hook_dir")
+scan="$repo_dir/scripts/secret-scan.ts"
+# Plain node only strips types from 22.18 on; older 22.x fails with
+# ERR_UNKNOWN_FILE_EXTENSION. Run the scanner through the project's tsx, and
+# fall back to node when node_modules was never installed.
+if [ -x "$repo_dir/node_modules/.bin/tsx" ]; then
+  scan_runner="$repo_dir/node_modules/.bin/tsx"
+else
+  scan_runner=node
+fi
 refs=$(cat)
 if [ -z "$refs" ]; then
   # Manual run (no ref list on stdin): scan what a push of HEAD would publish.
-  node "$hook_dir/../scripts/secret-scan.ts" --staged-only || exit $?
+  "$scan_runner" "$scan" --staged-only || exit $?
 else
-  printf '%s\n' "$refs" | node "$hook_dir/../scripts/secret-scan.ts" --pre-push || exit $?
+  printf '%s\n' "$refs" | "$scan_runner" "$scan" --pre-push || exit $?
 fi
