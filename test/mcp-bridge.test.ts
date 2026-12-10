@@ -567,6 +567,40 @@ describe('createMcpBridge', () => {
     expect(lines.some((l) => l.includes('delivery_ignored'))).toBe(true);
   });
 
+  it('answers a parked wait with a soft "still blocked" result and ignores a late delivery', async () => {
+    const lines: string[] = [];
+    const bridge = await makeBridge({ toolPreTimeoutMs: 60, batchWindowMs: 30 }, lines);
+    bridge.setTools(KEY, [...TOOLS, { name: 'wait', description: 'Wait for jobs' }]);
+    const client = await connect(bridge);
+    const batches = recordBatches(bridge);
+
+    const pending = client.callTool({ name: 'pi__wait', arguments: {} });
+    await waitFor(() => batches.length === 1, 'batch');
+    const result = await pending; // resolved by the pre-emptive timeout, not by Pi
+    expect(result.isError).toBe(false); // soft: still blocked, not failed
+    expect(textOf(result)).toContain('still blocked after 60 ms');
+    expect(textOf(result)).toContain('End the turn');
+    expect(textOf(result)).toContain('next turn');
+
+    // a late deliverResults for the timed-out call is ignored and logged
+    bridge.deliverResults(KEY, [
+      { callId: batches[0][0].callId, content: [{ type: 'text', text: 'late' }] },
+    ]);
+    expect(lines.some((l) => l.includes('delivery_ignored'))).toBe(true);
+  });
+
+  it('serves the wait tool description with a provider-mode note; other tools untouched', async () => {
+    const bridge = await makeBridge();
+    bridge.setTools(KEY, [...TOOLS, { name: 'wait', description: 'Wait for jobs' }]);
+    const client = await connect(bridge);
+    const { tools } = await client.listTools();
+    const wait = tools.find((t) => t.name === 'pi__wait');
+    const echo = tools.find((t) => t.name === 'pi__echo');
+    expect(wait?.description).toContain('Wait for jobs');
+    expect(wait?.description).toContain('only this wait');
+    expect(echo?.description).toBe('Echo text back');
+  });
+
   it('a throwing batch handler is caught and logged, the bridge keeps working', async () => {
     const lines: string[] = [];
     const bridge = await makeBridge({}, lines);

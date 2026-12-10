@@ -72,6 +72,16 @@ export const DEFAULT_MCP_SERVER_NAME = 'pi';
  */
 export const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
+/**
+ * Pi's `wait` parks on background jobs that can outlive the per-turn budget.
+ * In provider mode the harness also exposes its own wait tool, which cannot
+ * see Pi's jobs; the served description steers the model to this one and to
+ * the end-turn contract for the soft pre-timeout answer below.
+ */
+const WAIT_TOOL_NAME = 'wait';
+const WAIT_DESCRIPTION_NOTE =
+  'Provider-mode note: only this wait sees Pi background jobs (pi__task agents, pi__bash jobs); the harness wait tool does not. If it answers "still blocked", end the turn — the job result is delivered when it completes and starts your next turn.';
+
 /** A Pi tool of the owning session, as far as the MCP bridge needs it. */
 export interface BridgeTool {
   readonly name: string;
@@ -233,6 +243,14 @@ function toInputSchema(parameters: unknown): Record<string, unknown> {
 
 function textResult(text: string, isError: boolean): CallToolResult {
   return { content: [{ type: 'text', text }], isError };
+}
+
+/** Served description: verbatim, except `wait` also carries the provider-mode note. */
+function servedDescription(tool: BridgeTool): string {
+  const base = tool.description ?? '';
+  return tool.name === WAIT_TOOL_NAME
+    ? [base, WAIT_DESCRIPTION_NOTE].filter(Boolean).join('\n\n')
+    : base;
 }
 
 /**
@@ -412,15 +430,23 @@ export async function createMcpBridge(options: CreateMcpBridgeOptions = {}): Pro
         resolved: false,
         timer: setTimeout(() => {
           // pre-emptive timeout: Vibe enforces a hard 60 s per-turn budget, so
-          // the bridge answers itself at toolPreTimeoutMs (ADR-0006)
+          // the bridge answers itself at toolPreTimeoutMs (ADR-0006). `wait`
+          // gets a soft answer: Pi is still blocking on a background job and
+          // its result arrives in a later turn — an error would make the
+          // model treat a live wait as failed.
           log('timeout', { key: session.key, callId, piToolName, toolPreTimeoutMs });
           finishCall(
             session,
             call,
-            textResult(
-              `Pi tool did not finish within ${toolPreTimeoutMs} ms (Vibe enforces a 60 s per-turn budget)`,
-              true
-            )
+            piToolName === WAIT_TOOL_NAME
+              ? textResult(
+                  `wait is still blocked after ${toolPreTimeoutMs} ms (Vibe enforces a 60 s per-turn budget). End the turn or finish other work; the job result is delivered when it completes and starts your next turn. Do not call wait again in this turn.`,
+                  false
+                )
+              : textResult(
+                  `Pi tool did not finish within ${toolPreTimeoutMs} ms (Vibe enforces a 60 s per-turn budget)`,
+                  true
+                )
           );
         }, toolPreTimeoutMs),
       };
@@ -440,7 +466,7 @@ export async function createMcpBridge(options: CreateMcpBridgeOptions = {}): Pro
     server.setRequestHandler(ListToolsRequestSchema, () => ({
       tools: session.tools.map((tool) => ({
         name: `${PI_TOOL_PREFIX}${tool.name}`,
-        description: tool.description ?? '',
+        description: servedDescription(tool),
         inputSchema: toInputSchema(tool.parameters),
       })),
     }));
