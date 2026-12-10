@@ -11,6 +11,7 @@ import {
   buildBridgeToolMetaPrefix,
   buildProviderProcessEnv,
   DISABLE_AUTO_APPROVE,
+  DISABLE_RUNTIME_TOOL_FEATURES,
   EXT_NOTIFICATION_CONFIG_CHANGED,
   NEVER_SET_ENV_KEYS,
   sanitizeInheritedEnv,
@@ -54,6 +55,8 @@ describe('VIBE_* env key names (pinned so a Vibe rename fails loudly)', () => {
       ACTIVE_MODEL: 'VIBE_ACTIVE_MODEL',
       DEFAULT_APPROVAL_POLICY: 'VIBE_DEFAULT_APPROVAL_POLICY',
       ENABLE_AUTO_APPROVE: 'VIBE_ENABLE_AUTO_APPROVE',
+      ENABLE_BACKGROUND_PROCESSES: 'VIBE_ENABLE_BACKGROUND_PROCESSES',
+      ENABLE_SUBAGENTS: 'VIBE_ENABLE_SUBAGENTS',
       ENABLED_TOOLS: 'VIBE_ENABLED_TOOLS',
       MCP_SERVERS: 'VIBE_MCP_SERVERS',
     });
@@ -108,7 +111,7 @@ describe('MCP server wiring', () => {
 });
 
 describe('provider-mode process env (ADR-0006 / ADR-0007)', () => {
-  it('sets exactly the four VIBE_* vars with the verified values', () => {
+  it('sets exactly the six VIBE_* vars with the verified values', () => {
     const env = buildProviderProcessEnv({
       modelAlias: 'devstral-small',
       bridgeServerName: 'pi',
@@ -120,6 +123,9 @@ describe('provider-mode process env (ADR-0006 / ADR-0007)', () => {
     expect(env[VIBE_ENV.DEFAULT_APPROVAL_POLICY]).toBe(APPROVAL_POLICY_ASK);
     expect(env[VIBE_ENV.ENABLE_AUTO_APPROVE]).toBe('false');
     expect(env[VIBE_ENV.ENABLE_AUTO_APPROVE]).toBe(DISABLE_AUTO_APPROVE);
+    expect(env[VIBE_ENV.ENABLE_BACKGROUND_PROCESSES]).toBe(DISABLE_RUNTIME_TOOL_FEATURES);
+    expect(env[VIBE_ENV.ENABLE_SUBAGENTS]).toBe(DISABLE_RUNTIME_TOOL_FEATURES);
+    expect(DISABLE_RUNTIME_TOOL_FEATURES).toBe('false');
     expect(env[VIBE_ENV.ENABLED_TOOLS]).toBe('["pi*_pi__*","read_file"]');
     // env-configured MCP servers would override the per-session ACP entries
     expect(VIBE_ENV.MCP_SERVERS in env).toBe(false);
@@ -137,6 +143,9 @@ describe('provider-mode process env (ADR-0006 / ADR-0007)', () => {
     expect(env[VIBE_ENV.ACTIVE_MODEL]).toBeUndefined();
     expect(env[VIBE_ENV.ENABLED_TOOLS]).toBeUndefined();
     expect(env[VIBE_ENV.MCP_SERVERS]).toBeUndefined();
+    // the runtime builtin tool families stay on for a discovery-only process
+    expect(VIBE_ENV.ENABLE_BACKGROUND_PROCESSES in env).toBe(false);
+    expect(VIBE_ENV.ENABLE_SUBAGENTS in env).toBe(false);
     // the permission policy stays provider-mode even without a bridge server
     expect(env[VIBE_ENV.DEFAULT_APPROVAL_POLICY]).toBe(APPROVAL_POLICY_ASK);
     expect(env[VIBE_ENV.ENABLE_AUTO_APPROVE]).toBe(DISABLE_AUTO_APPROVE);

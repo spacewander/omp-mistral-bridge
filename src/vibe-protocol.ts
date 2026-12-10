@@ -55,6 +55,30 @@ export const VIBE_ENV = Object.freeze({
    */
   ENABLE_AUTO_APPROVE: 'VIBE_ENABLE_AUTO_APPROVE',
   /**
+   * `"false"` disables Vibe's background-process runtime tool family.
+   * Top-level Vibe config key `enable_background_processes`
+   * (`vibe/core/config/vibe_schema.py:1427-1441`); the env layer maps a
+   * top-level field to `VIBE_<FIELD_NAME_UPPER>`
+   * (`vibe/core/config/layers/environment.py:79`). The runtime wires it to
+   * `RustToolSettings.background_processes` (`vibe/app_server/_runtime.py:2246-2258`),
+   * where `"false"` selects `RustDisabledRuntimeToolFeature`. Verified against
+   * vibe-acp 3.1.5 source.
+   */
+  ENABLE_BACKGROUND_PROCESSES: 'VIBE_ENABLE_BACKGROUND_PROCESSES',
+  /**
+   * `"false"` disables Vibe's subagent runtime tool family.
+   * Top-level Vibe config key `enable_subagents`
+   * (`vibe/core/config/vibe_schema.py:1427-1441`); the env layer maps a
+   * top-level field to `VIBE_<FIELD_NAME_UPPER>`
+   * (`vibe/core/config/layers/environment.py:79`). The runtime wires it to
+   * `RustToolSettings.subagents` (`vibe/app_server/_runtime.py:2246-2258`),
+   * where `"false"` selects `RustDisabledRuntimeToolFeature`. The `agents.*` /
+   * `subagent.*` builtins are outside `RUST_BUILTIN_TOOL_SOURCES` (ADR-0011
+   * Consequences), so disabling subagents closes that path. Verified against
+   * vibe-acp 3.1.5 source.
+   */
+  ENABLE_SUBAGENTS: 'VIBE_ENABLE_SUBAGENTS',
+  /**
    * JSON array of tool-name globs (fnmatch, case-insensitive) matched against
    * the published MCP display name `{server}_{tool}` and the plain builtin
    * name. Builtins that match no glob and that Vibe maps through
@@ -126,6 +150,8 @@ export function sanitizeInheritedEnv(
 export const APPROVAL_POLICY_ASK = 'ask';
 /** Value for `VIBE_ENABLE_AUTO_APPROVE` in provider mode (AGENTS.md §15). */
 export const DISABLE_AUTO_APPROVE = 'false';
+/** Value for `VIBE_ENABLE_BACKGROUND_PROCESSES` / `VIBE_ENABLE_SUBAGENTS` in provider mode. */
+export const DISABLE_RUNTIME_TOOL_FEATURES = 'false';
 
 /** Prefix of the bridge's MCP tool names as offered to Vibe. */
 export const PI_TOOL_PREFIX = 'pi__';
@@ -249,8 +275,12 @@ export interface ProviderProcessEnvParams {
  * fire. The bridge layers this over {@link sanitizeInheritedEnv} of the
  * inherited `process.env`, never over the raw environment.
  *
- * `VIBE_ACTIVE_MODEL` / `VIBE_ENABLED_TOOLS` are only set when the
- * corresponding param is present (discovery spawns without them).
+ * `VIBE_ACTIVE_MODEL` / `VIBE_ENABLED_TOOLS` / the runtime tool-family
+ * switches are only set when the corresponding param is present (discovery
+ * spawns without them). `VIBE_ENABLE_BACKGROUND_PROCESSES` /
+ * `VIBE_ENABLE_SUBAGENTS` are provider-mode only (`bridgeServerName`
+ * present) and stop Vibe's visible-but-denied builtin tool families from
+ * burning model steps.
  */
 export function buildProviderProcessEnv(params: ProviderProcessEnvParams): Record<string, string> {
   const env: Record<string, string> = {
@@ -258,8 +288,11 @@ export function buildProviderProcessEnv(params: ProviderProcessEnvParams): Recor
     [VIBE_ENV.ENABLE_AUTO_APPROVE]: DISABLE_AUTO_APPROVE,
   };
   if (params.modelAlias !== undefined) env[VIBE_ENV.ACTIVE_MODEL] = params.modelAlias;
-  if (params.bridgeServerName !== undefined)
+  if (params.bridgeServerName !== undefined) {
     env[VIBE_ENV.ENABLED_TOOLS] = buildEnabledToolsEnvValue(params.bridgeServerName);
+    env[VIBE_ENV.ENABLE_BACKGROUND_PROCESSES] = DISABLE_RUNTIME_TOOL_FEATURES;
+    env[VIBE_ENV.ENABLE_SUBAGENTS] = DISABLE_RUNTIME_TOOL_FEATURES;
+  }
   return env;
 }
 

@@ -183,7 +183,9 @@ describe('VibeProcessPool: spawn, env, handshake, dispose', () => {
       expect(env[VIBE_ENV.ACTIVE_MODEL]).toBe('devstral-small');
       expect(env[VIBE_ENV.DEFAULT_APPROVAL_POLICY]).toBe('ask');
       expect(env[VIBE_ENV.ENABLE_AUTO_APPROVE]).toBe('false');
+      expect(env[VIBE_ENV.ENABLE_BACKGROUND_PROCESSES]).toBe('false');
       expect(JSON.parse(env[VIBE_ENV.ENABLED_TOOLS])).toEqual(['pi*_pi__*', 'read_file']);
+      expect(env[VIBE_ENV.ENABLE_SUBAGENTS]).toBe('false');
       // VIBE_MCP_SERVERS would override the per-session ACP entry whole
       expect(VIBE_ENV.MCP_SERVERS in env).toBe(false);
       // the bridge never SETS a never-set key; an inherited VIBE_HOME passes through
@@ -388,6 +390,9 @@ describe('AcpSession.newSession', () => {
       expect(VIBE_ENV.ACTIVE_MODEL in env).toBe(false);
       expect(VIBE_ENV.ENABLED_TOOLS in env).toBe(false);
       expect(VIBE_ENV.MCP_SERVERS in env).toBe(false);
+      // provider-only runtime tool switches are absent from a discovery child
+      expect(VIBE_ENV.ENABLE_BACKGROUND_PROCESSES in env).toBe(false);
+      expect(VIBE_ENV.ENABLE_SUBAGENTS in env).toBe(false);
       expect(env[VIBE_ENV.DEFAULT_APPROVAL_POLICY]).toBe('ask');
       expect(proc.modelLabel).toBe('default');
 

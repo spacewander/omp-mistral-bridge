@@ -10,8 +10,10 @@
  *   (ADR-0007); the alias for a Pi model id comes from the discovery map
  *   (api id → alias, ADR-0005).
  * - Turn flows per `decideFlow` (ADR-0003, src/session-map.ts):
- *   - `rebuild` → new ACP session, prompt = system prompt + HISTORY_PREAMBLE + renderTranscript;
- *   - `delta` → same ACP session, prompt = renderDelta of the new messages;
+ *   - `rebuild` → new ACP session, prompt = system prompt + provider tool
+ *     directive + HISTORY_PREAMBLE + renderTranscript (ADR-0003);
+ *   - `delta` → same ACP session, prompt = provider tool directive +
+ *     renderDelta of the new messages;
  *   - `continueToolResults` → `mcpBridge.deliverResults` for the parked batch,
  *     keep consuming the SAME still-running ACP prompt; MCP calls of a later
  *     wave that arrived while the batch was with Pi are emitted right away
@@ -89,9 +91,11 @@ import {
 } from './session-map.ts';
 import {
   HISTORY_PREAMBLE,
+  PROVIDER_TOOL_DIRECTIVE,
   findImitatedToolCallText,
   renderDelta,
   renderTranscript,
+  withProviderToolDirective,
 } from './transcript.ts';
 
 /** Options of {@link MistralProvider}. */
@@ -554,8 +558,8 @@ export class MistralProvider {
     if (decision.flow === 'delta') {
       const live = this.live.get(key);
       if (live && live.prompt.isSettled && !live.session.dirty) {
-        // same ACP session, only the new message(s) as the next prompt
-        const input = renderDelta(decision.newMessages);
+        // same ACP session: directive + only the new message(s) as the next prompt
+        const input = withProviderToolDirective(renderDelta(decision.newMessages));
         const prompt = live.session.prompt(input);
         this.startTurn(key, state, live.session, prompt, context.messages, stream, model, options);
         return;
@@ -568,7 +572,7 @@ export class MistralProvider {
     await this.startRebuild(args, bridge, pool);
   }
 
-  /** Rebuild flow: close the old ACP session, open a new one, prompt = system prompt + HISTORY_PREAMBLE + transcript. */
+  /** Rebuild flow: close the old ACP session, open a new one, prompt = system prompt + tool directive + HISTORY_PREAMBLE + transcript. */
   private async startRebuild(
     args: {
       model: Model<Api>;
@@ -612,13 +616,14 @@ export class MistralProvider {
     state.modelAlias = modelAlias;
     state.systemPromptDigest = hashText(systemPrompt);
     const transcript = renderTranscript(context.messages);
-    // Frame the rebuilt history as a read-only log (HISTORY_PREAMBLE) so the
-    // model does not imitate the past-tool-call records as text (real-run
-    // finding after an abort-triggered rebuild, ADR-0003; record shape and
-    // detection per ADR-0010).
-    const promptText = systemPrompt
-      ? `${systemPrompt}\n\n${HISTORY_PREAMBLE}\n\n${transcript}`
-      : `${HISTORY_PREAMBLE}\n\n${transcript}`;
+    // Point the model at the pi__ MCP tools first (PROVIDER_TOOL_DIRECTIVE:
+    // denied builtin definitions stay visible and cost a step when called),
+    // then frame the rebuilt history as a read-only log
+    // (HISTORY_PREAMBLE) so the model does not imitate the past-tool-call
+    // records as text (real-run finding after an abort-triggered rebuild,
+    // ADR-0003; record shape and detection per ADR-0010).
+    const promptBody = `${PROVIDER_TOOL_DIRECTIVE}\n\n${HISTORY_PREAMBLE}\n\n${transcript}`;
+    const promptText = systemPrompt ? `${systemPrompt}\n\n${promptBody}` : promptBody;
     let prompt: AcpPrompt;
     try {
       prompt = session.prompt(promptText);
