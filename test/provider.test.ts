@@ -29,7 +29,7 @@ import type { BridgeConfig } from '../src/config.ts';
 import { AcpClientError, QUOTA_ERROR_PREFIX, AUTH_ERROR_HINT } from '../src/acp-client.ts';
 import { createMcpBridge, type CreateMcpBridgeOptions, type McpBridge } from '../src/mcp-bridge.ts';
 import { MistralProvider } from '../src/provider.ts';
-import { HISTORY_PREAMBLE, renderTranscript } from '../src/transcript.ts';
+import { HISTORY_PREAMBLE, PROVIDER_TOOL_DIRECTIVE, renderTranscript } from '../src/transcript.ts';
 import {
   PROMPT_RESPONSE_USAGE,
   TOOL_CALL_META_TOOL_NAME,
@@ -393,10 +393,10 @@ describe('MistralProvider.streamSimple: text turn + delta reuse (ADR-0003)', () 
         'done',
       ]);
       expect(second.message.stopReason).toBe('stop');
-      // still one ACP session, but a second prompt carrying ONLY the new message
+      // still one ACP session, but a second prompt carrying the directive + ONLY the new message
       expect(h.sessionNews()).toBe(1);
       expect(h.prompts()).toHaveLength(2);
-      expect(h.prompts()[1].params.prompt[0].text).toBe('again');
+      expect(h.prompts()[1].params.prompt[0].text).toBe(`${PROVIDER_TOOL_DIRECTIVE}\n\nagain`);
     } finally {
       await h.provider.dispose();
     }
@@ -426,7 +426,7 @@ describe('MistralProvider.streamSimple: text turn + delta reuse (ADR-0003)', () 
       expect(text1).toContain(HISTORY_PREAMBLE);
       // (b) exactly after the system prompt and before the first [user] line
       expect(text1).toBe(
-        `${SYSTEM_PROMPT}\n\n${HISTORY_PREAMBLE}\n\n${renderTranscript(messages)}`
+        `${SYSTEM_PROMPT}\n\n${PROVIDER_TOOL_DIRECTIVE}\n\n${HISTORY_PREAMBLE}\n\n${renderTranscript(messages)}`
       );
       expect(text1.indexOf(SYSTEM_PROMPT)).toBeLessThan(text1.indexOf(HISTORY_PREAMBLE));
       expect(text1.indexOf(HISTORY_PREAMBLE)).toBeLessThan(text1.indexOf('[user]\n'));
@@ -451,7 +451,7 @@ describe('MistralProvider.streamSimple: text turn + delta reuse (ADR-0003)', () 
       expect(second.message.stopReason).toBe('stop');
       expect(h.prompts()).toHaveLength(2);
       const text2 = h.prompts()[1].params.prompt[0].text as string;
-      expect(text2).toBe('more');
+      expect(text2).toBe(`${PROVIDER_TOOL_DIRECTIVE}\n\nmore`);
       expect(text2).not.toContain(HISTORY_PREAMBLE);
     } finally {
       await h.provider.dispose();
@@ -482,9 +482,11 @@ describe('MistralProvider.streamSimple: text turn + delta reuse (ADR-0003)', () 
       expect(first.message.stopReason).toBe('stop');
       expect(h.prompts()).toHaveLength(1);
       const text1 = h.prompts()[0].params.prompt[0].text as string;
-      // exactly the preamble + transcript: no system prompt, no leading "\n\n"
-      expect(text1).toBe(`${HISTORY_PREAMBLE}\n\n${renderTranscript(messages)}`);
-      expect(text1.startsWith(HISTORY_PREAMBLE)).toBe(true);
+      // exactly the directive + preamble + transcript: no system prompt
+      expect(text1).toBe(
+        `${PROVIDER_TOOL_DIRECTIVE}\n\n${HISTORY_PREAMBLE}\n\n${renderTranscript(messages)}`
+      );
+      expect(text1.startsWith(`${PROVIDER_TOOL_DIRECTIVE}\n\n${HISTORY_PREAMBLE}`)).toBe(true);
       expect(text1).not.toContain(SYSTEM_PROMPT);
     } finally {
       await h.provider.dispose();
@@ -1979,7 +1981,7 @@ describe('MistralProvider.streamSimple: model switch (ADR-0007)', () => {
       expect(sessionNewsAll(h)).toBe(2); // no third session
       const promptsAgent2 = promptsOf(h, 1);
       expect(promptsAgent2).toHaveLength(2);
-      expect(promptsAgent2[1].params.prompt[0].text).toBe('more'); // delta, not full transcript
+      expect(promptsAgent2[1].params.prompt[0].text).toBe(`${PROVIDER_TOOL_DIRECTIVE}\n\nmore`); // delta, not full transcript
     } finally {
       await h.provider.dispose();
     }
@@ -2390,7 +2392,7 @@ describe('MistralProvider.streamSimple: steering abandons a parked prompt (ADR-0
       expect(third.message.content).toEqual([{ type: 'text', text: 'answer 3' }]);
       expect(h.sessionNews()).toBe(2); // no extra rebuild
       expect(h.prompts()).toHaveLength(3); // third prompt on the SAME ACP session
-      expect(h.prompts()[2].params.prompt[0].text).toBe('more'); // delta = new message only
+      expect(h.prompts()[2].params.prompt[0].text).toBe(`${PROVIDER_TOOL_DIRECTIVE}\n\nmore`); // delta = new message only
     } finally {
       await h.provider.dispose();
     }

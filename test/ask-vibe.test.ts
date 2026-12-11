@@ -203,6 +203,9 @@ describe('ask_vibe tool registration + basic ask (ADR-0004)', () => {
       expect(VIBE_ENV.MCP_SERVERS in env).toBe(false);
       expect(VIBE_ENV.ENABLED_TOOLS in env).toBe(false);
       expect(VIBE_ENV.ACTIVE_MODEL in env).toBe(false);
+      // AskVibe keeps Vibe's tool families: no provider-mode runtime switches
+      expect(VIBE_ENV.ENABLE_BACKGROUND_PROCESSES in env).toBe(false);
+      expect(VIBE_ENV.ENABLE_SUBAGENTS in env).toBe(false);
       expect(env[VIBE_ENV.ENABLE_AUTO_APPROVE]).toBe('false');
       expect(env[VIBE_ENV.DEFAULT_APPROVAL_POLICY]).toBe('ask');
 

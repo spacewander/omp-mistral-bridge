@@ -4,6 +4,7 @@
 // stability contract (same content -> same digest, any content change ->
 // different digest, regenerated ids/timestamps/usage do not matter).
 import { describe, expect, it } from 'vitest';
+import type * as acp from '@agentclientprotocol/sdk';
 import type {
   AssistantMessage,
   JsonObject,
@@ -17,12 +18,14 @@ import {
   DEFAULT_MAX_TRANSCRIPT_CHARS,
   HEAD_TRUNCATED_MARKER,
   HISTORY_PREAMBLE,
+  PROVIDER_TOOL_DIRECTIVE,
   TRUNCATED_MARKER,
   canonicalJson,
   digestMessages,
   findImitatedToolCallText,
   renderDelta,
   renderTranscript,
+  withProviderToolDirective,
 } from '../src/transcript.ts';
 
 const ts = 1_700_000_000_000;
@@ -385,6 +388,36 @@ describe('HISTORY_PREAMBLE (rebuild prompt framing, ADR-0003)', () => {
     expect(HISTORY_PREAMBLE).toMatch(/[Nn]ever write a tool call as text/);
     expect(HISTORY_PREAMBLE).toMatch(/call it through the normal tool-calling interface/);
     expect(HISTORY_PREAMBLE).toContain('logged without a result');
+  });
+});
+
+describe('PROVIDER_TOOL_DIRECTIVE (standing tool-interface directive)', () => {
+  it('is one short English paragraph naming the pi__ MCP tools and forbidding Vibe builtin tools', () => {
+    expect(typeof PROVIDER_TOOL_DIRECTIVE).toBe('string');
+    expect(PROVIDER_TOOL_DIRECTIVE.length).toBeLessThanOrEqual(300);
+    expect(PROVIDER_TOOL_DIRECTIVE).not.toContain('\n');
+    expect(PROVIDER_TOOL_DIRECTIVE).toContain('`pi__`');
+    expect(PROVIDER_TOOL_DIRECTIVE).toContain('Do not call Vibe builtin tools');
+  });
+
+  it('prepends the directive to a text prompt', () => {
+    expect(withProviderToolDirective('hello')).toBe(`${PROVIDER_TOOL_DIRECTIVE}\n\nhello`);
+  });
+
+  it('keeps an empty text prompt empty (never a directive-only prompt)', () => {
+    expect(withProviderToolDirective('')).toBe('');
+  });
+
+  it('prepends the directive as a leading text block to a content-block prompt', () => {
+    const image: acp.ContentBlock = { type: 'image', data: 'aGVsbG8=', mimeType: 'image/png' };
+    expect(withProviderToolDirective([image])).toEqual([
+      { type: 'text', text: PROVIDER_TOOL_DIRECTIVE },
+      image,
+    ]);
+  });
+
+  it('keeps an empty content-block prompt empty', () => {
+    expect(withProviderToolDirective([])).toEqual([]);
   });
 });
 

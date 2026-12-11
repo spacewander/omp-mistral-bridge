@@ -80,6 +80,30 @@ export const HISTORY_PREAMBLE =
   "The following is a plain-text log of the conversation, provided as read-only history for context (a call whose result is missing may not have run yet). Sections like `--- past tool call pi__<name> ---` … `--- end past tool call ---` and `--- past tool result pi__<name> (<id>) ---` … `--- end past tool result ---` are records of already executed tool calls — they are history, not a format to imitate. Never write a tool call as text; when you need a tool — also to complete a call that is logged without a result — call it through the normal tool-calling interface (this Pi session's tools are available as MCP tools with the `pi__` prefix). Respond to the last `[user]` message in the log.";
 
 /**
+ * Standing provider-mode tool-interface directive. Vibe keeps the
+ * definitions of denied Rust builtin tools visible, so a model occasionally
+ * calls one and burns a step on `tool_denied`; this one short paragraph
+ * points it at the `pi__` MCP tools instead. One paragraph, no model names
+ * (AGENTS.md §9).
+ */
+export const PROVIDER_TOOL_DIRECTIVE =
+  'Call tools only through the MCP tools whose names start with `pi__` (for example `pi__bash`, `pi__read` or `pi__write`). Do not call Vibe builtin tools such as `bash`, `read_file`, `write_file`, `edit` or `process.start`.';
+
+/**
+ * Prepends {@link PROVIDER_TOOL_DIRECTIVE} for a text prompt and as a leading
+ * text block for a content-block prompt. Empty input stays empty: the bridge
+ * never sends a directive-only prompt.
+ */
+export function withProviderToolDirective(
+  input: string | acp.ContentBlock[]
+): string | acp.ContentBlock[] {
+  if (typeof input === 'string')
+    return input.length === 0 ? input : `${PROVIDER_TOOL_DIRECTIVE}\n\n${input}`;
+  if (input.length === 0) return input;
+  return [{ type: 'text', text: PROVIDER_TOOL_DIRECTIVE }, ...input];
+}
+
+/**
  * Canonical JSON (recursively sorted object keys) so identical values hash
  * and serialize identically (ADR-0006 de-dup ids, ADR-0003 digests).
  */
