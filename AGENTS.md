@@ -290,7 +290,12 @@ The bridge must stay on exactly that path:
 - Long Pi tools in provider mode: Vibe enforces a hard 60 s per-turn effect
   budget, so the bridge pre-emptively times Pi tools out at ~55 s and returns
   a "killed at budget" result; MCP handlers de-duplicate repeated calls by a
-  deterministic request id (ADR-0006).
+  deterministic request id (ADR-0006). Pi's `wait` is the one exception:
+  a still-blocked wait is answered with a soft "still blocked" result
+  (`isError: false`) pointing at the end-turn contract, because its job
+  result arrives in a later turn — an error answer made models treat a
+  live wait as failed. The `wait` description served over MCP carries the
+  same note.
 - In AskVibe mode, permission requests go to Pi's UI. Without a UI
   (print mode, subagents) they are **rejected**. Auto-approve exists only as
   an explicit opt-in config flag and is never the default (ADR-0004).
