@@ -376,6 +376,9 @@ export const USAGE_UPDATE_COST = 'cost';
  * promptTokens, completionTokens, cachedTokens (cached read tokens, 3.0.1+),
  * totalTokens, steps. `usage_update.size` (same notification, no `_meta`) is
  * the active model's context window (ADR-0005 capability source).
+ * `promptTokens` INCLUDES `cachedTokens` (cached reads are a subset of the
+ * prompt) and `totalTokens` is prompt + completion; the client splits the
+ * cached part out to match Pi's usage shape (src/acp-client.ts).
  */
 export const USAGE_UPDATE_META = Object.freeze({
   promptTokens: 'promptTokens',
@@ -545,6 +548,7 @@ export function modeStateFromConfigOptions(
  * cachedReadTokens}`, cachedReadTokens omitted when 0; paid run prompts 1-2,
  * research §"Vibe 3.1.4 paid run"). The SDK 2.9.1 stable types do not declare
  * it, but it passes through on the wire, so the client reads it via this
- * pinned key.
+ * pinned key. Like `_meta.promptTokens`, `inputTokens` includes the cached
+ * reads in `cachedReadTokens`.
  */
 export const PROMPT_RESPONSE_USAGE = 'usage';
