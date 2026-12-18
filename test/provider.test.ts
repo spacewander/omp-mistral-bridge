@@ -111,6 +111,9 @@ const READ_TOOL: Tool = {
   parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
 };
 
+/** The timing fields omp's host reads from a delivered assistant message. */
+type TimedMessage = AssistantMessage & { duration?: number; ttft?: number };
+
 const ts = 1_700_000_000_000;
 
 function user(content: UserMessage['content']): UserMessage {
@@ -289,12 +292,12 @@ const textTurnScript: PromptScript = async (params, agent) => {
     used: 100,
     size: 200_000,
     cost: { amount: 0.001, currency: 'USD' },
-    _meta: { promptTokens: 80, completionTokens: 20, cachedTokens: 5, totalTokens: 105, steps: 2 },
+    _meta: { promptTokens: 80, completionTokens: 20, cachedTokens: 5, totalTokens: 100, steps: 2 },
   });
   return {
     stopReason: 'end_turn',
     [PROMPT_RESPONSE_USAGE]: {
-      totalTokens: 105,
+      totalTokens: 100,
       inputTokens: 80,
       outputTokens: 20,
       cachedReadTokens: 5,
@@ -347,16 +350,23 @@ describe('MistralProvider.streamSimple: text turn + delta reuse (ADR-0003)', () 
         { type: 'thinking', thinking: 'let me think' },
         { type: 'text', text: 'Hello world' },
       ]);
-      // usage from the ACP side incl. cached tokens; cost forced to 0 (ADR-0003)
+      // usage from the ACP side: Vibe's promptTokens include cached reads, so
+      // Pi's input is the uncached remainder; cost forced to 0 (ADR-0003)
       expect(first.message.usage).toEqual({
-        input: 80,
+        input: 75,
         output: 20,
         cacheRead: 5,
         cacheWrite: 0,
-        totalTokens: 105,
+        totalTokens: 100,
         contextTokens: 100,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
       });
+      // omp computes its tok/s readout from `duration` (and TTFT from
+      // `ttft`); both must be present on the delivered message.
+      expect(first.message).toHaveProperty('duration');
+      expect(first.message).toHaveProperty('ttft');
+      expect((first.message as TimedMessage).duration).toBeGreaterThanOrEqual(0);
+      expect((first.message as TimedMessage).ttft).toBeGreaterThanOrEqual(0);
 
       // one ACP session, spawned with the model alias from the alias map
       expect(h.sessionNews()).toBe(1);
@@ -540,6 +550,7 @@ describe('MistralProvider.streamSimple: tool turn (park/resume, ADR-0002)', () =
         'done',
       ]);
       expect(first.message.stopReason).toBe('toolUse');
+      expect((first.message as TimedMessage).duration).toBeGreaterThanOrEqual(0);
       const toolCalls = first.message.content.filter((b) => b.type === 'toolCall');
       expect(toolCalls).toHaveLength(1);
       const call = toolCalls[0];
@@ -564,10 +575,92 @@ describe('MistralProvider.streamSimple: tool turn (park/resume, ADR-0002)', () =
 
       expect(second.types).toEqual(['start', 'text_start', 'text_delta', 'text_end', 'done']);
       expect(second.message.stopReason).toBe('stop');
+      expect((second.message as TimedMessage).duration).toBeGreaterThanOrEqual(0);
+      expect((second.message as TimedMessage).ttft).toBeGreaterThanOrEqual(0);
       expect(second.message.content).toEqual([{ type: 'text', text: 'done after tool' }]);
       // continuation: NO new ACP session and NO new prompt — the parked one resumed
       expect(h.sessionNews()).toBe(1);
       expect(h.prompts()).toHaveLength(1);
+    } finally {
+      await h.provider.dispose();
+    }
+  });
+
+  it('reports per-message usage deltas across a parked continuation (Vibe counters are session cumulative)', async () => {
+    const h = makeProvider({
+      promptScript: async (params, agent) => {
+        const sessionId = params.sessionId;
+        await sendUpdate(agent, sessionId, {
+          sessionUpdate: 'usage_update',
+          used: 100,
+          size: 200_000,
+          _meta: {
+            promptTokens: 80,
+            completionTokens: 20,
+            cachedTokens: 5,
+            totalTokens: 100,
+            steps: 1,
+          },
+        });
+        await sendToolCallUpdate(agent, sessionId, 'effect-1', { text: 'hi' });
+        const client = await h.mcpClient();
+        await client.callTool({ name: 'pi__echo', arguments: { text: 'hi' } });
+        await sendUpdate(agent, sessionId, {
+          sessionUpdate: 'usage_update',
+          used: 150,
+          size: 200_000,
+          _meta: {
+            promptTokens: 180,
+            completionTokens: 40,
+            cachedTokens: 10,
+            totalTokens: 220,
+            steps: 2,
+          },
+        });
+        await sendUpdate(agent, sessionId, {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'done' },
+        });
+        return {
+          stopReason: 'end_turn',
+          [PROMPT_RESPONSE_USAGE]: {
+            totalTokens: 220,
+            inputTokens: 180,
+            outputTokens: 40,
+            cachedReadTokens: 10,
+          },
+        };
+      },
+    });
+    try {
+      const first = await collectStream(
+        h.provider.streamSimple(MODEL, contextOf([user('run the tool')]), { sessionId: 'pi-1' })
+      );
+      expect(first.message.stopReason).toBe('toolUse');
+      expect(first.message.usage).toMatchObject({
+        input: 75,
+        output: 20,
+        cacheRead: 5,
+        totalTokens: 100,
+      });
+      const call = first.message.content.find((b) => b.type === 'toolCall');
+      if (call?.type !== 'toolCall') throw new Error('expected a toolCall');
+      const second = await collectStream(
+        h.provider.streamSimple(
+          MODEL,
+          contextOf([user('run the tool'), first.message, toolResult(call.id, 'echo', 'hi')]),
+          { sessionId: 'pi-1' }
+        )
+      );
+      expect(second.message.stopReason).toBe('stop');
+      // The continuation reports only the second model step's delta, never
+      // the whole ACP prompt's cumulative counters (which inflated tok/s).
+      expect(second.message.usage).toMatchObject({
+        input: 95,
+        output: 20,
+        cacheRead: 5,
+        totalTokens: 120,
+      });
     } finally {
       await h.provider.dispose();
     }
@@ -2779,14 +2872,14 @@ describe('MistralProvider.streamSimple: dead-turn corrective retry (ADR-0010)', 
         promptTokens: 80,
         completionTokens: 20,
         cachedTokens: 5,
-        totalTokens: 105,
+        totalTokens: 100,
         steps: 2,
       },
     });
     return {
       stopReason: 'end_turn',
       [PROMPT_RESPONSE_USAGE]: {
-        totalTokens: 105,
+        totalTokens: 100,
         inputTokens: 80,
         outputTokens: 20,
         cachedReadTokens: 5,
@@ -2804,7 +2897,7 @@ describe('MistralProvider.streamSimple: dead-turn corrective retry (ADR-0010)', 
     return {
       stopReason: 'end_turn',
       [PROMPT_RESPONSE_USAGE]: {
-        totalTokens: 105,
+        totalTokens: 100,
         inputTokens: 80,
         outputTokens: 20,
         cachedReadTokens: 5,
@@ -2832,7 +2925,7 @@ describe('MistralProvider.streamSimple: dead-turn corrective retry (ADR-0010)', 
         return {
           stopReason: 'end_turn',
           [PROMPT_RESPONSE_USAGE]: {
-            totalTokens: 105,
+            totalTokens: 100,
             inputTokens: 80,
             outputTokens: 20,
             cachedReadTokens: 5,
@@ -2929,7 +3022,7 @@ describe('MistralProvider.streamSimple: dead-turn corrective retry (ADR-0010)', 
         return {
           stopReason: 'end_turn',
           [PROMPT_RESPONSE_USAGE]: {
-            totalTokens: fake.promptCount === 1 ? 105 : 210,
+            totalTokens: fake.promptCount === 1 ? 100 : 200,
             // Vibe reports session totals; the second prompt's delta is this
             // turn's spend (the counters only ever grow).
             inputTokens: fake.promptCount === 1 ? 80 : 160,
@@ -2948,11 +3041,11 @@ describe('MistralProvider.streamSimple: dead-turn corrective retry (ADR-0010)', 
       // usage of the most recent ACP result (the second dead response) —
       // never unset on a dead/dead-again turn
       expect(first.message.usage).toEqual({
-        input: 80,
+        input: 75,
         output: 20,
         cacheRead: 5,
         cacheWrite: 0,
-        totalTokens: 105,
+        totalTokens: 100,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
       });
       // exactly one corrective prompt, on the same ACP session
@@ -3134,7 +3227,7 @@ describe('MistralProvider.streamSimple: dead-turn corrective retry (ADR-0010)', 
         return {
           stopReason: 'end_turn',
           [PROMPT_RESPONSE_USAGE]: {
-            totalTokens: 105,
+            totalTokens: 100,
             inputTokens: 80,
             outputTokens: 20,
             cachedReadTokens: 5,
@@ -3264,8 +3357,8 @@ describe('MistralProvider.streamSimple: dead-turn corrective retry (ADR-0010)', 
       // the corrective settle has not happened yet: the usage is the dead
       // response's (stale for the corrective part)
       const snapshot = structuredClone(first.message.usage);
-      expect(snapshot.totalTokens).toBe(105);
-      expect(snapshot.input).toBe(80);
+      expect(snapshot.totalTokens).toBe(100);
+      expect(snapshot.input).toBe(75);
       expect(snapshot.output).toBe(20);
 
       // teardown settles the corrective prompt with different usage; the

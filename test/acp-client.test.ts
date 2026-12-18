@@ -143,12 +143,12 @@ const defaultPromptScript: PromptScript = async (params, agent) => {
     used: 100,
     size: 200_000,
     cost: { amount: 0.001, currency: 'USD' },
-    _meta: { promptTokens: 80, completionTokens: 20, cachedTokens: 5, totalTokens: 105, steps: 2 },
+    _meta: { promptTokens: 80, completionTokens: 20, cachedTokens: 5, totalTokens: 100, steps: 2 },
   });
   return {
     stopReason: 'end_turn',
     [PROMPT_RESPONSE_USAGE]: {
-      totalTokens: 105,
+      totalTokens: 100,
       inputTokens: 80,
       outputTokens: 20,
       cachedReadTokens: 5,
@@ -479,13 +479,14 @@ describe('prompt: streaming, event mapping, result', () => {
         type: 'success',
         content: [{ type: 'text', text: 'hi' }],
       });
-      // usage_update: tokens incl. cached, cost forced to 0, context size/used surfaced
+      // usage_update: Vibe's promptTokens include cached reads, so Pi's input
+      // is the uncached remainder and cacheRead carries the cached subset.
       expect(usage.usage).toEqual({
-        input: 80,
+        input: 75,
         output: 20,
         cacheRead: 5,
         cacheWrite: 0,
-        totalTokens: 105,
+        totalTokens: 100,
         contextTokens: 100,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
       });
@@ -494,10 +495,10 @@ describe('prompt: streaming, event mapping, result', () => {
 
       // prompt response: stopReason + usage from the unstable response field
       expect(result.stopReason).toBe('end_turn');
-      expect(result.usage.input).toBe(80);
+      expect(result.usage.input).toBe(75);
       expect(result.usage.output).toBe(20);
       expect(result.usage.cacheRead).toBe(5);
-      expect(result.usage.totalTokens).toBe(105);
+      expect(result.usage.totalTokens).toBe(100);
       expect(result.usage).toMatchObject({ contextTokens: 100 });
       expect(result.usage.cost).toEqual({
         input: 0,
@@ -523,13 +524,13 @@ describe('prompt: streaming, event mapping, result', () => {
             promptTokens: first ? 80 : 180,
             completionTokens: first ? 20 : 40,
             cachedTokens: first ? 5 : 10,
-            totalTokens: first ? 105 : 225,
+            totalTokens: first ? 100 : 220,
           },
         });
         return {
           stopReason: 'end_turn',
           [PROMPT_RESPONSE_USAGE]: {
-            totalTokens: first ? 105 : 225,
+            totalTokens: first ? 100 : 220,
             inputTokens: first ? 80 : 180,
             outputTokens: first ? 20 : 40,
             cachedReadTokens: first ? 5 : 10,
@@ -543,17 +544,18 @@ describe('prompt: streaming, event mapping, result', () => {
 
       const first = await collect(session.prompt('first'));
       expect(first.result.usage).toMatchObject({
-        input: 80,
+        input: 75,
         output: 20,
         cacheRead: 5,
-        totalTokens: 105,
+        totalTokens: 100,
         contextTokens: 100,
       });
 
       const second = await collect(session.prompt('second'));
-      // Vibe reports 180/40/10/225 cumulatively; this turn spent the delta.
+      // Vibe reports prompt 180 (10 cached), completion 40 cumulatively; this
+      // turn spent the delta: 95 uncached input, 5 cached, 20 output.
       expect(second.result.usage).toMatchObject({
-        input: 100,
+        input: 95,
         output: 20,
         cacheRead: 5,
         totalTokens: 120,
