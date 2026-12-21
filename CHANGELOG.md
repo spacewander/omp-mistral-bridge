@@ -8,6 +8,15 @@ Semantic Versioning.
 
 ### Changed
 
+- Provider-mode usage now follows Pi's token shape: Vibe counts cached reads
+  inside `promptTokens`, so the bridge subtracts them into `cacheRead` instead
+  of reporting them twice in `input` and the context/prompt totals. A parked
+  prompt's continuation also gets a fresh usage baseline, so each Pi message
+  reports only its own model step instead of the whole ACP prompt's cumulative
+  counters (which produced tok/s readings in the thousands).
+- Delivered assistant messages carry `duration` and `ttft`, so omp can show
+  its tok/s readout and record model performance instead of treating the
+  bridge's turns as untimed.
 - Provider mode answers a parked `wait` that hits the ~55 s pre-emptive
   timeout with a soft "still blocked" result (`isError: false`) that spells
   out the end-turn contract, instead of the "killed at budget" error. A

@@ -256,6 +256,13 @@ function zeroCost(): Usage['cost'] {
  * they count every model call since the session started and climb past the
  * context window on their own (the runtime comment on `_context_tokens` says
  * exactly that). A Usage for one turn is the delta from the prompt baseline.
+ *
+ * Vibe's `promptTokens` INCLUDES cached reads (`TokenUsage.cached_input_tokens`
+ * is documented as the part of `input_tokens` served from cache, and Vibe's
+ * own total is prompt + completion). Pi instead keeps `input` uncached and
+ * carries the cached subset in `cacheRead`, with
+ * `totalTokens = input + output + cacheRead + cacheWrite`. The mapping
+ * subtracts cached from prompt so both sides agree on the same turn.
  */
 interface CumulativeUsage {
   input: number;
@@ -309,11 +316,18 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 function mapWireUsage(raw: unknown, fallback: CumulativeUsage): CumulativeUsage {
   if (!isPlainObject(raw)) return fallback;
   const wire = raw as WirePromptUsage;
+  const cacheRead = num(wire.cachedReadTokens);
+  const prompt = num(wire.inputTokens);
+  const input = Math.max(0, prompt - cacheRead);
+  const output = num(wire.outputTokens);
   return {
-    input: num(wire.inputTokens),
-    output: num(wire.outputTokens),
-    cacheRead: num(wire.cachedReadTokens),
-    totalTokens: num(wire.totalTokens),
+    input,
+    output,
+    cacheRead,
+    // Vibe's total is prompt + completion, which matches Pi's
+    // input + output + cacheRead once cached reads are split out. Compute it
+    // when an older Vibe version omits the field.
+    totalTokens: num(wire.totalTokens) || prompt + output,
   };
 }
 
@@ -323,12 +337,15 @@ function mapUsageUpdate(update: acp.UsageUpdate): {
   contextUsed: number;
 } {
   const meta = isPlainObject(update._meta) ? update._meta : {};
+  const cacheRead = num(meta[USAGE_UPDATE_META.cachedTokens]);
+  const prompt = num(meta[USAGE_UPDATE_META.promptTokens]);
+  const output = num(meta[USAGE_UPDATE_META.completionTokens]);
   return {
     cumulative: {
-      input: num(meta[USAGE_UPDATE_META.promptTokens]),
-      output: num(meta[USAGE_UPDATE_META.completionTokens]),
-      cacheRead: num(meta[USAGE_UPDATE_META.cachedTokens]),
-      totalTokens: num(meta[USAGE_UPDATE_META.totalTokens]),
+      input: Math.max(0, prompt - cacheRead),
+      output,
+      cacheRead,
+      totalTokens: num(meta[USAGE_UPDATE_META.totalTokens]) || prompt + output,
     },
     contextSize: update.size,
     contextUsed: update.used,
@@ -611,6 +628,17 @@ export class AcpSession {
     this.activePrompt = prompt;
     void this.runPrompt(prompt, blocks);
     return prompt;
+  }
+
+  /**
+   * Starts the next Pi message's usage window at the current cumulative
+   * counters. One ACP prompt spans several Pi messages when a tool call parks
+   * and resumes it, and Vibe's counters stay cumulative for the whole prompt;
+   * without this the continuation would re-report every earlier step, which
+   * inflated its tok/s and session totals.
+   */
+  markUsageBaseline(): void {
+    this.usageBaseline = this.cumulativeUsage;
   }
 
   private async runPrompt(prompt: AcpPrompt, blocks: acp.ContentBlock[]): Promise<void> {

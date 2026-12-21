@@ -132,11 +132,15 @@ export interface MistralProviderOptions {
 /** The Pi-side view of one in-flight `streamSimple` call. */
 interface TurnStream {
   stream: AssistantMessageEventStream;
-  message: AssistantMessage;
+  message: TimedAssistantMessage;
   /** Content index of the currently open text block, if any. */
   openText: number | null;
   /** Content index of the currently open thinking block, if any. */
   openThinking: number | null;
+  /** `performance.now()` when this Pi stream attached to the ACP prompt. */
+  startedAt: number;
+  /** `performance.now()` of the first streamed thinking/text delta (TTFT). */
+  firstDeltaAt: number | undefined;
   /** True once the terminal event was pushed (toolUse park or done/error). */
   ended: boolean;
   /** True once the dead-turn corrective prompt (ADR-0010) was sent. */
@@ -180,6 +184,17 @@ interface LiveTurn {
 /** Upper bound for awaiting Pi's `onResponse` before the terminal error event. */
 const ON_RESPONSE_WAIT_MS = 1_000;
 
+/**
+ * AssistantMessage plus the timing fields omp reads from a delivered message.
+ * omp's host computes its tok/s readout from `duration` and its TTFT from
+ * `ttft`; pi-ai's own `durationMs` is not what it reads. Hosts that do not
+ * know the extra fields ignore them.
+ */
+interface TimedAssistantMessage extends AssistantMessage {
+  duration?: number;
+  ttft?: number;
+}
+
 function zeroUsage(): Usage {
   return {
     input: 0,
@@ -191,7 +206,7 @@ function zeroUsage(): Usage {
   };
 }
 
-function newAssistantMessage(model: Model<Api>): AssistantMessage {
+function newAssistantMessage(model: Model<Api>): TimedAssistantMessage {
   return {
     role: 'assistant',
     content: [],
@@ -430,6 +445,7 @@ export class MistralProvider {
     for (const live of this.live.values()) {
       const turn = live.current;
       if (!turn.ended) {
+        this.stampTiming(turn);
         this.endAborted(
           turn.stream,
           live.state,
@@ -670,6 +686,7 @@ export class MistralProvider {
       live.state.dirty = true;
       const turn = live.current;
       if (!turn.ended) {
+        this.stampTiming(turn);
         turn.message.stopReason = 'error';
         turn.message.errorMessage = String(error);
         turn.stream.push({ type: 'error', reason: 'error', error: turn.message });
@@ -686,6 +703,8 @@ export class MistralProvider {
       message: newAssistantMessage(model),
       openText: null,
       openThinking: null,
+      startedAt: performance.now(),
+      firstDeltaAt: undefined,
       ended: false,
       correctiveSent: false,
       checkedContentLength: 0,
@@ -735,7 +754,10 @@ export class MistralProvider {
         // dispose()/a replacing turn may have run while the callback was awaited
         if (this.live.get(live.key) !== live) return;
       }
-      if (!this.finishTurn(live, model, outcome, failure)) return;
+      if (!this.finishTurn(live, model, outcome, failure)) {
+        live.session.markUsageBaseline();
+        return;
+      }
       // Dead turn (ADR-0010): finishTurn asked for the one corrective prompt
       try {
         live.prompt = live.session.prompt(DEAD_TURN_CORRECTION_PROMPT);
@@ -747,7 +769,7 @@ export class MistralProvider {
         // (a quota error is not expected from a synchronous prompt() throw, the
         // guard keeps this path symmetric with the main one)
         if (this.live.get(live.key) !== live) return;
-        this.finishTurn(live, model, null, classified);
+        if (!this.finishTurn(live, model, null, classified)) live.session.markUsageBaseline();
         return;
       }
     }
@@ -764,6 +786,7 @@ export class MistralProvider {
     }
     switch (event.type) {
       case 'text_delta': {
+        turn.firstDeltaAt ??= performance.now();
         if (turn.openThinking !== null) this.closeThinking(live);
         if (turn.openText === null) {
           turn.message.content.push({ type: 'text', text: '' });
@@ -785,6 +808,7 @@ export class MistralProvider {
         return;
       }
       case 'thinking_delta': {
+        turn.firstDeltaAt ??= performance.now();
         if (turn.openText !== null) this.closeText(live);
         if (turn.openThinking === null) {
           turn.message.content.push({ type: 'thinking', thinking: '' });
@@ -846,6 +870,14 @@ export class MistralProvider {
       partial: turn.message,
     });
     turn.openThinking = null;
+  }
+
+  /** Records omp's `duration`/`ttft` while the turn is still open. */
+  private stampTiming(turn: TurnStream): void {
+    const now = performance.now();
+    turn.message.duration = now - turn.startedAt;
+    if (turn.firstDeltaAt !== undefined)
+      turn.message.ttft = Math.max(0, turn.firstDeltaAt - turn.startedAt);
   }
 
   private emit(live: LiveTurn, event: AssistantMessageEvent): void {
@@ -917,10 +949,12 @@ export class MistralProvider {
       this.emit(live, { type: 'toolcall_start', contentIndex, partial: turn.message });
       this.emit(live, { type: 'toolcall_end', contentIndex, toolCall, partial: turn.message });
     }
+    this.stampTiming(turn);
     turn.message.stopReason = 'toolUse';
     this.emit(live, { type: 'done', reason: 'toolUse', message: turn.message });
     turn.ended = true;
     turn.stream.end();
+    live.session.markUsageBaseline();
     // Pi appends this assistant message and answers with toolResults, so the
     // sent prefix now includes it (decideFlow's continueToolResults check)
     recordSentPrefix(live.state, [...live.contextMessages, turn.message]);
@@ -944,6 +978,7 @@ export class MistralProvider {
     this.closeText(live);
     this.closeThinking(live);
     state.pendingToolBatch = null;
+    if (!turn.ended) this.stampTiming(turn);
 
     if (failure !== null) {
       const error = failure instanceof AcpClientError ? failure : classifyAcpError(failure);
